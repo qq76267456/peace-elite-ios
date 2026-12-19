@@ -420,7 +420,11 @@ double PEResidentMB(void)
     }
     PEConfig *config = [PEConfig shared];
     static uint64_t renderTick = 0;
-    if ((++renderTick % 60) == 0) {
+    // 游戏可能自己重排子视图把我压到下面，每 30 帧把覆盖层顶回最上层。
+    if ((++renderTick % 30) == 0 && _root.superview &&
+        _root.superview.subviews.lastObject != _root)
+        [_root.superview bringSubviewToFront:_root];
+    if ((renderTick % 60) == 0) {
         const PERenderStats heartbeatStats = PERenderLastStats();
         PELog("[渲染心跳] #%llu %.0ffps 绘制=%.1fms 采样=%.1fms 内存=%.1f MB",
               (unsigned long long)renderTick, heartbeatStats.framesPerSecond,
