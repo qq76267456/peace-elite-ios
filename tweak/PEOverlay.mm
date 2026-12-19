@@ -1,4 +1,4 @@
-// PEOverlay.mm - 覆盖窗口与采样线程实现。
+﻿// PEOverlay.mm - 覆盖窗口与采样线程实现。
 #import "PEOverlay.h"
 #import "PECompat.h"
 #import "PERender.h"
@@ -13,7 +13,9 @@
 
 namespace {
 constexpr int kBufferCount = 3;
-constexpr int kSampleIntervalMs = 8;   // ≈120Hz 采样，与 Android 采样节奏一致
+// 62Hz 采样：ESP 在 60fps 游戏里已经足够跟手，
+// 把每秒 mach_vm_read 次数与主线程同步次数砍一半，峰值内存与卡顿一起降。
+constexpr int kSampleIntervalMs = 16;
 
 // 物理占用（含 GPU 映射页）：jetsam 看的就是这个值，
 // 8 秒后退的场合必须每秒记一次才知道是不是被内存带走。
@@ -355,17 +357,22 @@ double PEResidentMB(void)
         if (index < 0) return;
         PEFrame *frame = _buffers[index];
         const bool wantBones = config.enableESP && (config.showSkeleton || config.showChams);
+        // 分段测内存：采样段与瞄准段谁在吃内存，心跳里直接看出来。
+        const double memBefore = PEResidentMB();
         PESampleFrame(frame, wantBones, false, 24);
+        const double memAfterSample = PEResidentMB();
         [[PEAimController shared] updateWithFrame:frame config:config];
+        const double memAfterAim = PEResidentMB();
         {
             std::lock_guard<std::mutex> lock(_bufferMutex);
             _publishedIndex = index;
         }
         // 每秒一行心跳：崩溃前最后一条心跳的时间点与内存就是死因证据。
         static uint64_t heartbeat = 0;
-        if ((++heartbeat % 125) == 0) {
-            PELog("[采样心跳] #%llu 角色=%d 内存=%.1f MB 状态=%s",
-                  (unsigned long long)heartbeat, frame->actorCount, PEResidentMB(),
+        if ((++heartbeat % 62) == 0) {
+            PELog("[采样心跳] #%llu 角色=%d 内存=%.1f MB (采样+%.1f 瞄准+%.1f) 状态=%s",
+                  (unsigned long long)heartbeat, frame->actorCount, memAfterAim,
+                  memAfterSample - memBefore, memAfterAim - memAfterSample,
                   frame->status[0] ? frame->status : "-");
         }
         // 采样到一半被菜单读取时，读取方拿的是 published 指针并置 busy。
@@ -401,7 +408,7 @@ double PEResidentMB(void)
 
     // 内存护栏：接近 jetsam 阈值就停一轮重绘，把压力让给游戏。
     const double footprint = PEResidentMB();
-    if (footprint > 850.0) {
+    if (footprint > 750.0) {
         static uint64_t lastGuardMs = 0;
         if (now - lastGuardMs > 3000) {
             lastGuardMs = now;
