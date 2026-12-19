@@ -2,6 +2,7 @@
 #import "PEMemory.h"
 #import "PECompat.h"
 
+#include <mach/mach_vm.h>
 #include <string>
 #include <vector>
 
