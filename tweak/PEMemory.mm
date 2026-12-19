@@ -314,6 +314,40 @@ uint64_t ScanImage(const PEImage *image, const Pattern &pattern, unsigned wanted
 
 } // namespace
 
+bool PEMDataSegmentRange(const PEImage *image, uint64_t *start, uint64_t *end)
+{
+    if (!image || !image->base || !start || !end) return false;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)image->base;
+    if (header->magic != MH_MAGIC_64) return false;
+
+    const uint8_t *cursor = (const uint8_t *)(header + 1);
+    bool found = false;
+    uint64_t bestStart = 0;
+    uint64_t bestEnd = 0;
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        const struct load_command *command = (const struct load_command *)cursor;
+        if (command->cmdsize == 0) break;
+        if (command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            // 精确匹配 "__DATA"（结尾的 NUL 也参与比较），
+            // 这样不会把 "__DATA_CONST" 一起算进来。
+            if (strncmp(segment->segname, "__DATA", 7) == 0) {
+                const uint64_t segmentStart = (uint64_t)segment->vmaddr + image->slide;
+                const uint64_t segmentEnd = segmentStart + (uint64_t)segment->vmsize;
+                if (segmentEnd <= segmentStart) { cursor += command->cmdsize; continue; }
+                if (!found || segmentStart < bestStart) bestStart = segmentStart;
+                if (!found || segmentEnd > bestEnd) bestEnd = segmentEnd;
+                found = true;
+            }
+        }
+        cursor += command->cmdsize;
+    }
+    if (!found) return false;
+    *start = bestStart;
+    *end = bestEnd;
+    return bestEnd > bestStart;
+}
+
 uint64_t PEMScanPattern(const PEImage *image, const char *pattern)
 {
     return PEMScanPatternNth(image, pattern, 0);
