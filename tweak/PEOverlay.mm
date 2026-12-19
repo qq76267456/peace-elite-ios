@@ -170,8 +170,10 @@ double PEResidentMB(void)
     _root.backgroundColor = UIColor.clearColor;
     _root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _window.rootViewController = [UIViewController new];
-    _window.rootViewController.view.backgroundColor = UIColor.clearColor;
-    [_window.rootViewController.view addSubview:_root];
+    // 直接把 _root 顶上 rootViewController 的 view 位置。
+    // 中间若再多一层全屏透明容器，标准 UIView.hitTest 在子视图全返回 nil 时
+    // 会返回"容器自己"，穿透就此断掉，游戏侧按钮（公告的 X）收不到触摸。
+    _window.rootViewController.view = _root;
 
     CGRect screenBounds = _window.bounds;
     _espView = [[PEEspView alloc] initWithFrame:screenBounds];
