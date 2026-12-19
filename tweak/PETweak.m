@@ -97,6 +97,7 @@ static void PECtor(void)
     // 只有一句日志：这一步都不执行，说明 dylib 根本没被 dyld 载入。
     PELogPhase("构造器进入");
     PELog("dylib 已加载，pid=%d，boot 延迟 %lld ms", (int)getpid(), (long long)PE_BOOT_DELAY_MS);
+    PELog("日志文件 %s", PELogFilePath());
 
     @try {
         if (UIApplication.sharedApplication) {
