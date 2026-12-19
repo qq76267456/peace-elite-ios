@@ -37,6 +37,7 @@ jobs:
           python3 tools/build_linux.py \
             --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
             --output build \
+            --arch arm64 \
             --min-ios 15.0
 
       - name: 产物体检
