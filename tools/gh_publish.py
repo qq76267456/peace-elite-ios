@@ -177,6 +177,39 @@ def wait_run(token, owner, repo, baseline_id=0, timeout=2400, interval=20):
     return None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+def fetch_artifact(url, token):
+    """artifact 的 archive_download_url 会 302 到签名 S3 链接；
+    签名链接带着 Authorization 头会 401，所以分两跳：先带 token 拿 Location，再裸取。"""
+    opener = urllib.request.build_opener(_NoRedirect())
+    signed = url
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}",
+                                               "User-Agent": "peace-elite-ios-publisher",
+                                               "Accept": "application/vnd.github+json"})
+    try:
+        with opener.open(req, timeout=90) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        if error.code in (301, 302, 303, 307, 308):
+            signed = error.headers.get("Location", "")
+        else:
+            return error.code, error.read()
+    if not signed:
+        return 599, b"redirect without location"
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(signed, timeout=180) as response:
+                return response.status, response.read()
+        except Exception as error:  # noqa: BLE001
+            log(f"[下载] 第 {attempt} 次失败：{type(error).__name__}: {error}")
+            time.sleep(2 * attempt)
+    return 599, b"download failed"
+
+
 def download_artifacts(token, owner, repo, run_id, out_dir):
     out_dir.mkdir(parents=True, exist_ok=True)
     status, body, _ = request("GET", f"{API}/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts", token)
@@ -191,7 +224,7 @@ def download_artifacts(token, owner, repo, run_id, out_dir):
     for artifact in artifacts:
         name = artifact["name"]
         target = out_dir / f"{name}.zip"
-        status, blob, _ = request("GET", artifact["archive_download_url"], token, raw=True)
+        status, blob = fetch_artifact(artifact["archive_download_url"], token)
         if status != 200:
             log(f"[下载] {name} 失败 {status}")
             continue
