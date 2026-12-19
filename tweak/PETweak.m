@@ -23,22 +23,33 @@ static void PBootOverlay(void)
 {
     @autoreleasepool {
         @try {
+            PELogPhase("boot 开始");
             PELog("==== 光头强AI · 和平精英 iOS 启动 ====");
+
+            PELogPhase("阶段1 定位主映像");
             PEImage image = {0};
             const bool hasImage = PEImageMain(&image);
             PELog("[引擎] 主映像基址 0x%llX（%s）",
                   (unsigned long long)image.base, hasImage ? image.name : "未找到");
+
+            PELogPhase("阶段2 连接引擎");
             const bool attached = PEAttach();
             PELog("[引擎] 首次连接 %s", attached ? "成功" : "待重试（采样线程会持续重连）");
             PELog("[引擎] %s", PEEngineDiagnostics());
+
+            PELogPhase("阶段3 触摸通道");
             PEHIDReset();
             PELog("[触摸] %s", PEHIDDiagnostics());
+
+            PELogPhase("阶段4 安装覆盖层");
             [[PEOverlay shared] install];
             PELog("[覆盖层] 已安装");
+            PELogPhase("boot 完成");
         } @catch (NSException *exception) {
             PELog("[崩溃保护] boot 抛异常 %s: %s",
                   exception.name.UTF8String ?: "?",
                   exception.reason.UTF8String ?: "?");
+            PELogPhase("boot 抛异常");
         }
     }
 }
@@ -81,7 +92,10 @@ static void PEWaitKeyWindowStep(void)
 __attribute__((constructor))
 static void PECtor(void)
 {
+    // 兜底信号处理要最早装：引擎/渲染起来之后的崩溃也能留下信号名与故障地址。
+    PECrashHandlerInstall();
     // 只有一句日志：这一步都不执行，说明 dylib 根本没被 dyld 载入。
+    PELogPhase("构造器进入");
     PELog("dylib 已加载，pid=%d，boot 延迟 %lld ms", (int)getpid(), (long long)PE_BOOT_DELAY_MS);
 
     @try {
