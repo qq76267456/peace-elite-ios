@@ -63,7 +63,8 @@ jobs:
             --output build/cprobe \
             --srcdir probe2 \
             --name PeaceCProbe \
-            --install-name @executable_path/Frameworks/PeaceCProbe.dylib \
+            --name PeaceCProbe \
+            --install-name @executable_path/PeaceCProbe.dylib \
             --arch arm64 \
             --min-ios 15.0 \
             --sign
