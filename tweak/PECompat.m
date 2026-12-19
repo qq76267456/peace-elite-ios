@@ -1,4 +1,4 @@
-#import "PECompat.h"
+﻿#import "PECompat.h"
 #include <os/lock.h>
 #include <pthread.h>
 #include <fcntl.h>
@@ -84,7 +84,7 @@ static void PESignalHandler(int sig, siginfo_t *info, void *context)
                            sig == SIGABRT ? "SIGABRT" :
                            sig == SIGILL  ? "SIGILL"  :
                            sig == SIGFPE  ? "SIGFPE"  : "SIGTRAP",
-                           info ? info->si_addr : nullptr,
+                           info ? info->si_addr : NULL,
                            (int)getpid(),
                            (unsigned long long)pthread_mach_thread_np(pthread_self()));
     if (n > 0) {
@@ -101,7 +101,7 @@ void PECrashHandlerInstall(void)
     stack_t stack = {0};
     stack.ss_sp = alternateStack;
     stack.ss_size = sizeof(alternateStack);
-    sigaltstack(&stack, nullptr);
+    sigaltstack(&stack, NULL);
 
     struct sigaction action = {0};
     action.sa_sigaction = PESignalHandler;
@@ -109,7 +109,7 @@ void PECrashHandlerInstall(void)
     sigemptyset(&action.sa_mask);
     const int signals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
-        sigaction(signals[i], &action, nullptr);
+        sigaction(signals[i], &action, NULL);
 }
 
 NSString *PELogSnapshot(void)
