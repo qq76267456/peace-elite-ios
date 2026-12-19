@@ -1,0 +1,390 @@
+// PEOverlay.mm - 覆盖窗口与采样线程实现。
+#import "PEOverlay.h"
+#import "PECompat.h"
+#import "PERender.h"
+#import "PEAim.h"
+#import "PEMenu.h"
+#import "PEEngine.h"
+#import "PEHID.h"
+
+#include <mutex>
+
+namespace {
+constexpr int kBufferCount = 3;
+constexpr int kSampleIntervalMs = 8;   // ≈120Hz 采样，与 Android 采样节奏一致
+}
+
+@interface PEEspView : UIView
+@property (nonatomic, weak) PEConfig *config;
+@property (nonatomic, weak) PEAimController *aim;
+@end
+
+@implementation PEEspView
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+        self.clearsContextBeforeDrawing = YES;
+    }
+    return self;
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    const PEFrame *frame = PEOverlay.shared.currentFrame;
+    if (!frame) return;
+    PERenderFrame(ctx, self.bounds.size, self, frame, self.config, self.aim);
+}
+@end
+
+#pragma mark - 根视图：菜单隐藏时让触摸穿透到游戏
+
+@interface PEOverlayRootView : UIView
+@property (nonatomic, weak) UIView *menuView;
+@property (nonatomic, weak) UIView *ballView;
+@property (nonatomic) BOOL menuVisible;
+@end
+
+@implementation PEOverlayRootView
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+{
+    if (self.menuVisible && self.menuView && !self.menuView.hidden) {
+        // 菜单显示时只让菜单区域吃掉触摸，其它区域继续发给游戏。
+        if (CGRectContainsPoint(self.menuView.frame, point))
+            return [super hitTest:point withEvent:event];
+        return nil;
+    }
+    if (self.ballView) {
+        const CGPoint local = [self.ballView convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.ballView.bounds, local)) return self.ballView;
+    }
+    return nil;   // 触摸穿透
+}
+
+@end
+
+@implementation PEOverlay {
+    UIWindow *_window;
+    PEOverlayRootView *_root;
+    PEEspView *_espView;
+    UIButton *_ball;
+    PEMenuController *_menu;
+    CADisplayLink *_link;
+    dispatch_source_t _sampleSource;
+    dispatch_queue_t _sampleQueue;
+    std::mutex _bufferMutex;
+    PEFrame *_buffers[kBufferCount];
+    int _publishedIndex;
+    bool _busy[kBufferCount];
+    BOOL _installed;
+    uint64_t _lastMenuUpdateMs;
+}
+
+@synthesize menuVisible = _menuVisible;
+@synthesize installed = _installed;
+
++ (instancetype)shared
+{
+    static PEOverlay *overlay = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ overlay = [PEOverlay new]; });
+    return overlay;
+}
+
+- (instancetype)init
+{
+    if ((self = [super init])) {
+        for (int i = 0; i < kBufferCount; ++i) {
+            _buffers[i] = new PEFrame{};
+            _busy[i] = false;
+        }
+        _publishedIndex = -1;
+    }
+    return self;
+}
+
+- (UIWindow *)hostWindow
+{
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.isKeyWindow) return window;
+    }
+    return UIApplication.sharedApplication.windows.firstObject;
+}
+
+- (void)install
+{
+    if (_installed) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self install]; });
+        return;
+    }
+    UIWindow *host = [self hostWindow];
+    if (!host) {
+        PELog("[覆盖层] 主窗口尚未就绪，稍后重试");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self install];
+        });
+        return;
+    }
+
+    PEConfig *config = [PEConfig shared];
+    [config load];
+    PEOffsetsLoad();
+    PEItemTableLoad();
+
+    _window = [[UIWindow alloc] initWithFrame:host.bounds];
+    _window.windowLevel = UIWindowLevelAlert + 1;
+    _window.backgroundColor = UIColor.clearColor;
+    _window.opaque = NO;
+    _window.hidden = NO;
+    if (@available(iOS 13.0, *)) _window.windowScene = host.windowScene;
+
+    _root = [[PEOverlayRootView alloc] initWithFrame:_window.bounds];
+    _root.backgroundColor = UIColor.clearColor;
+    _root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _window.rootViewController = [UIViewController new];
+    _window.rootViewController.view.backgroundColor = UIColor.clearColor;
+    [_window.rootViewController.view addSubview:_root];
+
+    CGRect screenBounds = _window.bounds;
+    _espView = [[PEEspView alloc] initWithFrame:screenBounds];
+    _espView.config = config;
+    _espView.aim = [PEAimController shared];
+    [_root addSubview:_espView];
+
+    _menu = [[PEMenuController alloc] initWithConfig:config];
+    // 灵动岛/刘海机型（iPhone 14 Pro Max 等）顶部避开安全区，底部让出 Home 手势条。
+    const UIEdgeInsets insets = _window.safeAreaInsets;
+    const CGFloat topInset = MAX(insets.top, 8.f) + 4.f;
+    const CGFloat bottomInset = MAX(insets.bottom, 8.f) + 4.f;
+    const CGFloat menuWidth = MIN(560.f, screenBounds.size.width * .56f);
+    _menu.view.frame = CGRectMake(screenBounds.size.width - menuWidth - 10.f, topInset,
+                                  menuWidth, screenBounds.size.height - topInset - bottomInset);
+    _menu.view.layer.cornerRadius = 16.f;
+    _menu.view.layer.masksToBounds = YES;
+    _menu.view.layer.borderWidth = .8f;
+    _menu.view.layer.borderColor = [UIColor colorWithWhite:1 alpha:.55].CGColor;
+    // 界面缩放锚在右上角，透明度直接作用在整块菜单上。
+    const CGFloat interfaceScale = MIN(MAX(config.interfaceScale, .6f), 1.8f);
+    _menu.view.layer.anchorPoint = CGPointMake(1, 0);
+    _menu.view.layer.position = CGPointMake(CGRectGetMaxX(_menu.view.frame), CGRectGetMinY(_menu.view.frame));
+    _menu.view.transform = CGAffineTransformMakeScale(interfaceScale, interfaceScale);
+    _menu.view.alpha = MIN(MAX(config.interfaceOpacity, .4f), 1.f);
+    _menu.view.hidden = !config.showMenu;
+    _root.menuView = _menu.view;
+    _root.menuVisible = config.showMenu;
+    _menuVisible = config.showMenu;
+    [_root addSubview:_menu.view];
+    [_window.rootViewController addChildViewController:_menu];
+
+    // 悬浮球：拖动会同步到配置，点一下即呼出/收起菜单。
+    _ball = [UIButton buttonWithType:UIButtonTypeCustom];
+    const CGFloat ballSize = MAX(28.f, config.aimBallSize * .32f);
+    _ball.frame = CGRectMake(config.aimBallX * screenBounds.size.width - ballSize * .5f,
+                             config.aimBallY * screenBounds.size.height - ballSize * .5f,
+                             ballSize, ballSize);
+    // 悬浮球同样钳在安全区内，免得贴到灵动岛或手势条上点不到。
+    CGRect ballFrame = _ball.frame;
+    ballFrame.origin.y = MAX(CGRectGetMinY(ballFrame), topInset);
+    ballFrame.origin.x = MIN(MAX(CGRectGetMinX(ballFrame), 4.f),
+                             screenBounds.size.width - CGRectGetWidth(ballFrame) - 4.f);
+    _ball.frame = ballFrame;
+    _ball.backgroundColor = [UIColor colorWithWhite:1 alpha:.28];
+    _ball.layer.cornerRadius = ballSize * .5f;
+    _ball.layer.borderWidth = 1;
+    _ball.layer.borderColor = [UIColor colorWithWhite:1 alpha:.7].CGColor;
+    _ball.titleLabel.font = [UIFont boldSystemFontOfSize:10];
+    [_ball setTitle:@"AI" forState:UIControlStateNormal];
+    [_ball setTitleColor:[UIColor colorWithWhite:.15 alpha:.9] forState:UIControlStateNormal];
+    [_ball addTarget:self action:@selector(ballTapped) forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(ballPanned:)];
+    [_ball addGestureRecognizer:pan];
+    _root.ballView = _ball;
+    [_root addSubview:_ball];
+
+    // menuToggleMode 0：三指轻点 + 悬浮球；1：只用悬浮球。
+    if (config.menuToggleMode == 0) {
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                             action:@selector(handleTripleTap)];
+        tap.numberOfTouchesRequired = 3;
+        tap.cancelsTouchesInView = NO;
+        [_root addGestureRecognizer:tap];
+    }
+
+    _window.hidden = NO;
+    [_window makeKeyAndVisible];
+    // 让游戏窗口取回键盘响应权，覆盖层只关心触摸。
+    [host makeKeyAndVisible];
+
+    if (config.preventCapture) [self applyCapturePrevention];
+
+    _sampleQueue = dispatch_queue_create("com.gtq.peaceelite.sample", DISPATCH_QUEUE_SERIAL);
+    _sampleSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _sampleQueue);
+    dispatch_source_set_timer(_sampleSource,
+                              dispatch_time(DISPATCH_TIME_NOW, 0),
+                              (uint64_t)kSampleIntervalMs * NSEC_PER_MSEC,
+                              (uint64_t)kSampleIntervalMs * NSEC_PER_MSEC / 4);
+    dispatch_source_set_event_handler(_sampleSource, ^{ [self sampleOnce]; });
+    dispatch_resume(_sampleSource);
+
+    _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    if (@available(iOS 15.0, *)) {
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 90);
+    }
+    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+
+    _installed = YES;
+    PELog("[覆盖层] 已安装：窗口 %.0fx%.0f 菜单宽度 %.0f", screenBounds.size.width,
+          screenBounds.size.height, menuWidth);
+    PELog("[引擎] %s", PEEngineDiagnostics());
+    PELog("[触摸] %s", PEHIDDiagnostics());
+}
+
+- (void)applyCapturePrevention
+{
+    // iOS 侧没有 FLAG_SECURE：把覆盖层挂进 secureTextEntry 的文本框视图树，
+    // 录制/截图管线会跳过该子树，效果等价于安卓的防录屏。
+    @try {
+        UITextField *secure = [[UITextField alloc] initWithFrame:_root.bounds];
+        secure.secureTextEntry = YES;
+        secure.userInteractionEnabled = NO;
+        secure.backgroundColor = UIColor.clearColor;
+        [_root insertSubview:secure atIndex:0];
+        UIView *canvas = secure.subviews.firstObject;
+        if (canvas) [canvas addSubview:_espView];
+        PELog("[覆盖层] 防录屏已应用");
+    } @catch (NSException *exception) {
+        PELog("[覆盖层] 防录屏应用失败: %s", exception.reason.UTF8String);
+    }
+}
+
+- (void)uninstall
+{
+    [_link invalidate];
+    _link = nil;
+    if (_sampleSource) {
+        dispatch_source_cancel(_sampleSource);
+        _sampleSource = nil;
+    }
+    [[PEAimController shared] releaseAll];
+    PEHIDReleaseAll();
+    _window.hidden = YES;
+    _window = nil;
+    _installed = NO;
+}
+
+- (void)sampleOnce
+{
+    @autoreleasepool {
+        PEConfig *config = [PEConfig shared];
+        int index = -1;
+        {
+            std::lock_guard<std::mutex> lock(_bufferMutex);
+            for (int i = 0; i < kBufferCount; ++i) {
+                if (!_busy[i] && i != _publishedIndex) { index = i; break; }
+            }
+        }
+        if (index < 0) return;
+        PEFrame *frame = _buffers[index];
+        const bool wantBones = config.enableESP && (config.showSkeleton || config.showChams);
+        PESampleFrame(frame, wantBones, false, 24);
+        [[PEAimController shared] updateWithFrame:frame config:config];
+        {
+            std::lock_guard<std::mutex> lock(_bufferMutex);
+            _publishedIndex = index;
+        }
+        // 采样到一半被菜单读取时，读取方拿的是 published 指针并置 busy。
+    }
+}
+
+- (const PEFrame *)currentFrame
+{
+    std::lock_guard<std::mutex> lock(_bufferMutex);
+    if (_publishedIndex < 0) return nullptr;
+    _busy[_publishedIndex] = true;
+    return _buffers[_publishedIndex];
+}
+
+// 绘制完成后释放 busy 的辅助：在 view 下一次绘制前由 tick 统一清理。
+- (void)tick:(CADisplayLink *)link
+{
+    const uint64_t now = PEMonotonicMs();
+    {
+        std::lock_guard<std::mutex> lock(_bufferMutex);
+        for (int i = 0; i < kBufferCount; ++i) {
+            if (i != _publishedIndex) _busy[i] = false;
+        }
+    }
+    PEConfig *config = [PEConfig shared];
+    if (config.adaptiveFrameRate == NO && config.targetFrameRate > 0) {
+        static uint64_t lastDrawMs = 0;
+        const uint64_t interval = (uint64_t)(1000.0 / MAX(config.targetFrameRate, 15));
+        if (now - lastDrawMs < interval) return;
+        lastDrawMs = now;
+    }
+    [_espView setNeedsDisplay];
+
+    if (now - _lastMenuUpdateMs > 900) {
+        _lastMenuUpdateMs = now;
+        const PERenderStats stats = PERenderLastStats();
+        const PEFrame *frame = [self currentFrame];
+        _menu.statusText = [NSString stringWithFormat:
+            @"%@\n%.1ffps · 绘制 %.1fms · 采样 %.1fms · 角色 %d",
+            frame && frame->status[0] ? [NSString stringWithUTF8String:frame->status] : @"等待采样",
+            stats.framesPerSecond, stats.drawMs, stats.sampleMs, frame ? frame->actorCount : 0];
+        {
+            std::lock_guard<std::mutex> lock(_bufferMutex);
+            if (_publishedIndex >= 0) _busy[_publishedIndex] = false;
+        }
+    }
+}
+
+- (void)ballTapped
+{
+    [self toggleMenu];
+}
+
+- (void)ballPanned:(UIPanGestureRecognizer *)pan
+{
+    const CGPoint delta = [pan translationInView:_root];
+    [pan setTranslation:CGPointZero inView:_root];
+    CGRect frame = _ball.frame;
+    frame.origin.x += delta.x;
+    frame.origin.y += delta.y;
+    const CGSize size = _root.bounds.size;
+    frame.origin.x = MIN(MAX(frame.origin.x, 0), size.width - frame.size.width);
+    frame.origin.y = MIN(MAX(frame.origin.y, 0), size.height - frame.size.height);
+    _ball.frame = frame;
+    PEConfig *config = [PEConfig shared];
+    config.aimBallX = (float)(CGRectGetMidX(frame) / MAX(size.width, 1));
+    config.aimBallY = (float)(CGRectGetMidY(frame) / MAX(size.height, 1));
+    if (pan.state == UIGestureRecognizerStateEnded) [config save];
+}
+
+- (void)handleTripleTap
+{
+    [self toggleMenu];
+}
+
+- (void)toggleMenu
+{
+    [self setMenuVisible:!_menuVisible];
+}
+
+- (void)setMenuVisible:(BOOL)visible
+{
+    _menuVisible = visible;
+    _menu.view.hidden = !visible;
+    _root.menuVisible = visible;
+    [PEConfig shared].showMenu = visible;
+    if (!visible) [[PEConfig shared] save];
+}
+
+@end
