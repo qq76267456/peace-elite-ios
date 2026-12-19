@@ -345,7 +345,7 @@ struct Target {
     bool bot = false;
 };
 
-PEVec3 BoneOrFallback(const PEActor &actor, int aimBone)
+PEVec3 BoneOrFallback(const PEActor &actor, int aimBone, float meters)
 {
     if (actor.bonesValid) {
         switch (aimBone) {
@@ -353,7 +353,7 @@ PEVec3 BoneOrFallback(const PEActor &actor, int aimBone)
             case 1: return actor.bones[2];              // 胸（spine_03）
             case 2: return actor.bones[5];              // 腰（pelvis）
             case 3: {                                   // 自适应：优先头，远距离用胸
-                if (actor.meters < 60.f) return actor.bones[0];
+                if (meters < 60.f) return actor.bones[0];
                 return actor.bones[2];
             }
             default: return actor.bones[0];
@@ -455,7 +455,7 @@ inline float ClampF(float value, float low, float high, float fallback)
     Target best{};
     const CGSize size = _viewport;
     const CGPoint crosshair = CGPointMake(size.width * .5f, size.height * .5f);
-    const float fovPixels = std::max(fovPixels, 1.f);
+    const float fovLimit = std::max(fovPixels, 1.f);
     const float maxMeters = 900.f;
     for (int i = 0; i < frame->actorCount; ++i) {
         const PEActor &actor = frame->actors[i];
@@ -472,13 +472,13 @@ inline float ClampF(float value, float low, float high, float fallback)
         candidate.origin = actor.location;
         candidate.meters = PEDistanceMeters(frame->camera.location, actor.location);
         if (candidate.meters > maxMeters) continue;
-        candidate.point = BoneOrFallback(actor, aimBone);
+        candidate.point = BoneOrFallback(actor, aimBone, candidate.meters);
         const PEVec2 screen = PEWorldToScreen(frame, candidate.point, size);
         if (!screen.valid) continue;
         const float dx = screen.x - crosshair.x;
         const float dy = screen.y - crosshair.y;
         candidate.pixelDistance = std::sqrt(dx * dx + dy * dy);
-        if (candidate.pixelDistance > fovPixels * 3.f) continue;
+        if (candidate.pixelDistance > fovLimit * 3.f) continue;
 
         const PECamera &camera = frame->camera;
         const so_touch::CameraBase base = so_touch::camera_base_from_delta(
