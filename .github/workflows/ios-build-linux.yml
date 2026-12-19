@@ -1,7 +1,8 @@
 name: ios-build-linux
 
-# 没有 macOS runner 额度时的构建通道：ubuntu + clang 交叉编 arm64/arm64e。
-# 产物是未签名 dylib，由 TrollFools / TrollStore 注入时统一重签。
+# 没有 macOS runner 额度时的构建通道：ubuntu + clang 交叉编 arm64。
+# 产物自带 ad-hoc 签名（LC_CODE_SIGNATURE），注入后 TrollFools 重签也不会冲突。
+# 同时产出 PeaceEliteProbe.dylib —— 最小探针，用来区分“容器问题”和“主逻辑闪退”。
 on:
   workflow_dispatch:
     inputs:
@@ -21,8 +22,7 @@ jobs:
         run: |
           clang --version
           (ld64.lld --version || true)
-          (llvm-lipo --version || true)
-          ls /usr/lib/llvm-*/bin | head -30 || true
+          (llvm-objdump --version || true)
 
       - name: 取 iPhoneOS SDK（稀疏检出，只拉一个版本）
         run: |
@@ -32,25 +32,54 @@ jobs:
           du -sh "${{ inputs.sdk_tag }}"
           ls "${{ inputs.sdk_tag }}" | head
 
-      - name: 交叉编译 dylib
+      - name: 交叉编译主 dylib（清段标志 + ad-hoc 签名）
         run: |
           python3 tools/build_linux.py \
             --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
             --output build \
             --arch arm64 \
-            --min-ios 15.0
+            --min-ios 15.0 \
+            --sign
+
+      - name: 交叉编译最小探针
+        run: |
+          python3 tools/build_linux.py \
+            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
+            --output build/probe \
+            --srcdir probe \
+            --name PeaceEliteProbe \
+            --install-name @executable_path/Frameworks/PeaceEliteProbe.dylib \
+            --arch arm64 \
+            --min-ios 15.0 \
+            --sign
 
       - name: 产物体检
         run: |
           file build/PeaceEliteTweak.dylib || true
+          file build/probe/PeaceEliteProbe.dylib || true
           python3 tools/verify_products.py build/PeaceEliteTweak.dylib --json build/verify.json || true
           cat build/verify.json || true
+          python3 - <<'PY'
+          import struct, pathlib
+          for p in ["build/PeaceEliteTweak.dylib", "build/probe/PeaceEliteProbe.dylib"]:
+              d = pathlib.Path(p).read_bytes()
+              ncmds, sizeofcmds = struct.unpack_from("<II", d, 16)
+              off, cmds = 32, []
+              for _ in range(ncmds):
+                  cmd, size = struct.unpack_from("<II", d, off)
+                  cmds.append(cmd)
+                  off += size
+              print(p, "bytes=", len(d), "ncmds=", ncmds,
+                    "LC_CODE_SIGNATURE=", 0x1d in cmds,
+                    "LC_DYLD_CHAINED_FIXUPS=", 0x80000034 in cmds)
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
           name: peace-elite-dylib
           path: |
             build/PeaceEliteTweak.dylib
-            build/PeaceEliteTweak.arm64
-            build/PeaceEliteTweak.arm64e
+            build/PeaceEliteProbe.dylib
+            build/probe/PeaceEliteProbe.dylib
+            build/probe/PeaceEliteProbe.arm64
             build/verify.json
