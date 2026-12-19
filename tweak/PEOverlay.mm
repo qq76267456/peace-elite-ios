@@ -1,4 +1,4 @@
-﻿// PEOverlay.mm - 覆盖窗口与采样线程实现。
+// PEOverlay.mm - 覆盖窗口与采样线程实现。
 #import "PEOverlay.h"
 #import "PECompat.h"
 #import "PERender.h"
@@ -68,15 +68,17 @@ double PEResidentMB(void)
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
 {
+    // 悬浮球永远优先命中：菜单展开时点它也能立刻收起。
+    // 旧实现把"菜单可见时菜单区域外一律穿透"写在最前面，悬浮球就被游戏吃掉了。
+    if (self.ballView && !self.ballView.hidden) {
+        const CGPoint ballPoint = [self.ballView convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.ballView.bounds, ballPoint)) return self.ballView;
+    }
     if (self.menuVisible && self.menuView && !self.menuView.hidden) {
         // 菜单显示时只让菜单区域吃掉触摸，其它区域继续发给游戏。
         if (CGRectContainsPoint(self.menuView.frame, point))
             return [super hitTest:point withEvent:event];
         return nil;
-    }
-    if (self.ballView) {
-        const CGPoint local = [self.ballView convertPoint:point fromView:self];
-        if (CGRectContainsPoint(self.ballView.bounds, local)) return self.ballView;
     }
     return nil;   // 触摸穿透
 }
