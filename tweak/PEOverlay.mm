@@ -15,7 +15,7 @@ namespace {
 constexpr int kBufferCount = 3;
 // 62Hz 采样：ESP 在 60fps 游戏里已经足够跟手，
 // 把每秒 mach_vm_read 次数与主线程同步次数砍一半，峰值内存与卡顿一起降。
-constexpr int kSampleIntervalMs = 16;
+constexpr int kSampleIntervalMs = 33;
 
 // 物理占用（含 GPU 映射页）：jetsam 看的就是这个值，
 // 8 秒后退的场合必须每秒记一次才知道是不是被内存带走。
@@ -410,7 +410,7 @@ double PEResidentMB(void)
 
     // 内存护栏：接近 jetsam 阈值就停一轮重绘，把压力让给游戏。
     const double footprint = PEResidentMB();
-    if (footprint > 750.0) {
+    if (footprint > 600.0) {
         static uint64_t lastGuardMs = 0;
         if (now - lastGuardMs > 3000) {
             lastGuardMs = now;
