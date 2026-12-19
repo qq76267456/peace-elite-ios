@@ -219,16 +219,28 @@ static UIWindow *PEKeyWindow(void)
 
 CGSize PEScreenPixelSize(void)
 {
+    // 采样线程每秒调上百次：每次都 dispatch_sync 主线程会把游戏渲染主线程拖住。
+    // 屏幕尺寸基本不变，缓存 1 秒，主线程同步次数从 ~125/s 降到 1/s。
+    static CGSize cached = {0, 0};
+    static uint64_t cachedAtMs = 0;
+    const uint64_t nowMs = PEMonotonicMs();
+    if (cached.width > 0 && nowMs - cachedAtMs < 1000) return cached;
+
     if ([NSThread isMainThread]) {
         UIWindow *window = PEKeyWindow();
-        if (window) return window.bounds.size;
-        return UIScreen.mainScreen.bounds.size;
+        cached = window ? window.bounds.size : UIScreen.mainScreen.bounds.size;
+        cachedAtMs = nowMs;
+        return cached;
     }
     __block CGSize size = CGSizeZero;
     dispatch_sync(dispatch_get_main_queue(), ^{
         UIWindow *window = PEKeyWindow();
         size = window ? window.bounds.size : UIScreen.mainScreen.bounds.size;
     });
+    if (size.width > 0) {
+        cached = size;
+        cachedAtMs = nowMs;
+    }
     return size;
 }
 
