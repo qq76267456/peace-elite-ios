@@ -65,6 +65,7 @@ jobs:
             --name PeaceCProbe \
             --name PeaceCProbe \
             --install-name @executable_path/PeaceCProbe.dylib \
+            --frameworks none \
             --arch arm64 \
             --min-ios 15.0 \
             --sign
