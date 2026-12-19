@@ -1,12 +1,8 @@
 name: ios-build-linux
 
-# 没有 macOS runner 额度时的构建通道：ubuntu + clang 交叉编 arm64。
-# 产物自带 ad-hoc 签名（LC_CODE_SIGNATURE），链接默认关闭 chained fixups
-# （走传统 LC_DYLD_INFO_ONLY），解决设备端"装载即退"。
-# 三件套：
-#   PeaceEliteTweak.dylib   完整内核包
-#   PeaceEliteProbe.dylib   ObjC 探针（只写一行日志）
-#   PeaceCProbe.dylib       纯 C 探针（零 ObjC/Foundation 依赖）
+# 交叉编译通道：ubuntu + clang/lld + theos 的 iPhoneOS SDK。
+# 本版重点：产出 arm64+arm64e 双切片 fat 包，并给一份"不签名"变体，
+# 用来判定设备端到底是卡架构还是卡签名。
 on:
   workflow_dispatch:
     inputs:
@@ -22,79 +18,96 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 工具链版本
-        run: |
-          clang --version
-          (ld64.lld --version || true)
-
-      - name: 取 iPhoneOS SDK（稀疏检出，只拉一个版本）
+      - name: 取 iPhoneOS SDK
         run: |
           git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdkrepo
           cd sdkrepo
           git sparse-checkout set "${{ inputs.sdk_tag }}"
           du -sh "${{ inputs.sdk_tag }}"
-          ls "${{ inputs.sdk_tag }}" | head
 
-      - name: 交叉编译主 dylib
+      - name: C 探针 fat（arm64 + arm64e，已签名）
+        continue-on-error: true
         run: |
           python3 tools/build_linux.py \
             --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
-            --output build \
-            --arch arm64 \
-            --min-ios 15.0 \
-            --sign
-
-      - name: 交叉编译 ObjC 探针
-        run: |
-          python3 tools/build_linux.py \
-            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
-            --output build/probe \
-            --srcdir probe \
-            --name PeaceEliteProbe \
-            --install-name @executable_path/Frameworks/PeaceEliteProbe.dylib \
-            --arch arm64 \
-            --min-ios 15.0 \
-            --sign
-
-      - name: 交叉编译纯 C 探针（零 ObjC 依赖）
-        run: |
-          python3 tools/build_linux.py \
-            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
-            --output build/cprobe \
+            --output build/pfat \
             --srcdir probe2 \
-            --name PeaceCProbe \
-            --name PeaceCProbe \
-            --install-name @executable_path/PeaceCProbe.dylib \
+            --name PeaceCProbeFat \
+            --install-name @executable_path/PeaceCProbeFat.dylib \
+            --frameworks none \
+            --arch arm64 --arch arm64e \
+            --min-ios 15.0 \
+            --sign
+
+      - name: 仅 arm64e 探针（验证 lld 能否链接 arm64e）
+        continue-on-error: true
+        run: |
+          python3 tools/build_linux.py \
+            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
+            --output build/pe \
+            --srcdir probe2 \
+            --name PeaceCProbeE \
+            --install-name @executable_path/PeaceCProbeE.dylib \
+            --frameworks none \
+            --arch arm64e \
+            --min-ios 15.0 \
+            --sign
+
+      - name: C 探针 arm64 未签名（交给 TrollFools 重签）
+        continue-on-error: true
+        run: |
+          python3 tools/build_linux.py \
+            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
+            --output build/praw \
+            --srcdir probe2 \
+            --name PeaceCProbeRaw \
+            --install-name @executable_path/PeaceCProbeRaw.dylib \
             --frameworks none \
             --arch arm64 \
+            --min-ios 15.0
+
+      - name: 主包 fat（arm64 + arm64e，已签名）
+        continue-on-error: true
+        run: |
+          python3 tools/build_linux.py \
+            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
+            --output build/main \
+            --arch arm64 --arch arm64e \
             --min-ios 15.0 \
             --sign
 
       - name: 产物体检
+        continue-on-error: true
         run: |
           python3 - <<'PY'
-          import struct, pathlib
-          paths = ["build/PeaceEliteTweak.dylib",
-                   "build/probe/PeaceEliteProbe.dylib",
-                   "build/cprobe/PeaceCProbe.dylib"]
-          for p in paths:
+          import struct, pathlib, glob
+          def describe(p):
               d = pathlib.Path(p).read_bytes()
-              ncmds, sizeofcmds = struct.unpack_from("<II", d, 16)
+              magic = struct.unpack_from(">I", d, 0)[0]
+              if magic == 0xCAFEBABE:
+                  n = struct.unpack_from(">I", d, 4)[0]
+                  archs = []
+                  for i in range(n):
+                      ct, cs, off, size, al = struct.unpack_from(">iiIII", d, 8 + i * 20)
+                      archs.append((hex(ct), size))
+                  print(p, "FAT", archs, "bytes=", len(d))
+                  return
+              ncmds = struct.unpack_from("<I", d, 16)[0]
               off, cmds = 32, []
               for _ in range(ncmds):
                   cmd, size = struct.unpack_from("<II", d, off)
                   cmds.append(cmd)
                   off += size
-              print(p, "bytes=", len(d), "ncmds=", ncmds,
-                    "LC_CODE_SIGNATURE=", 0x1d in cmds,
-                    "CHAINED_FIXUPS=", 0x80000034 in cmds,
-                    "DYLD_INFO=", 0x80000022 in cmds)
+              print(p, "thin cputype=", hex(struct.unpack_from("<i", d, 4)[0]),
+                    "bytes=", len(d), "ncmds=", ncmds,
+                    "CS=", 0x1d in cmds, "INFO=", 0x80000022 in cmds,
+                    "CHAINED=", 0x80000034 in cmds)
+          for p in sorted(glob.glob("build/**/*.dylib", recursive=True)):
+              describe(p)
           PY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: peace-elite-dylib
+          name: peace-probes
           path: |
-            build/PeaceEliteTweak.dylib
-            build/probe/PeaceEliteProbe.dylib
-            build/cprobe/PeaceCProbe.dylib
+            build/**/*.dylib
