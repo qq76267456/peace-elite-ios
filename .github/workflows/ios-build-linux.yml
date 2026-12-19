@@ -66,15 +66,26 @@ jobs:
             --arch arm64 \
             --min-ios 15.0
 
-      - name: 主包 fat（arm64 + arm64e，已签名）
+      - name: 主包 arm64 未签名（签名交给 TrollFools）
         continue-on-error: true
         run: |
           python3 tools/build_linux.py \
             --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
             --output build/main \
-            --arch arm64 --arch arm64e \
-            --min-ios 15.0 \
-            --sign
+            --arch arm64 \
+            --min-ios 15.0
+
+      - name: ObjC 探针未签名
+        continue-on-error: true
+        run: |
+          python3 tools/build_linux.py \
+            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
+            --output build/oprobe \
+            --srcdir probe \
+            --name PeaceEliteProbeRaw \
+            --install-name @executable_path/PeaceEliteProbeRaw.dylib \
+            --arch arm64 \
+            --min-ios 15.0
 
       - name: 产物体检
         continue-on-error: true
