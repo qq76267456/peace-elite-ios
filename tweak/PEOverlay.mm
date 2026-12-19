@@ -170,6 +170,11 @@ double PEResidentMB(void)
     _espView = [[PEEspView alloc] initWithFrame:screenBounds];
     _espView.config = config;
     _espView.aim = [PEAimController shared];
+    // 1x 位图：全屏 ESP 只画线框，1x 就够，位图内存直接降到 1/9。
+    // 3x 全屏后备存储在 120fps 下每秒要吃几十 MB，正是 jetsam 的入口。
+    _espView.contentScaleFactor = 1.0;
+    _espView.layer.drawsAsynchronously = NO;
+    _espView.layer.shouldRasterize = NO;
     [_root addSubview:_espView];
 
     _menu = [[PEMenuController alloc] initWithConfig:config];
@@ -393,13 +398,30 @@ double PEResidentMB(void)
               (unsigned long long)renderTick, heartbeatStats.framesPerSecond,
               heartbeatStats.drawMs, heartbeatStats.sampleMs, PEResidentMB());
     }
-    if (config.adaptiveFrameRate == NO && config.targetFrameRate > 0) {
-        static uint64_t lastDrawMs = 0;
-        const uint64_t interval = (uint64_t)(1000.0 / MAX(config.targetFrameRate, 15));
-        if (now - lastDrawMs < interval) return;
-        lastDrawMs = now;
+
+    // 内存护栏：接近 jetsam 阈值就停一轮重绘，把压力让给游戏。
+    const double footprint = PEResidentMB();
+    if (footprint > 850.0) {
+        static uint64_t lastGuardMs = 0;
+        if (now - lastGuardMs > 3000) {
+            lastGuardMs = now;
+            PELog("[护栏] 内存 %.1f MB 偏高，暂停重绘", footprint);
+        }
+        return;
     }
-    [_espView setNeedsDisplay];
+
+    // 强制限帧：没有对象时也按 120fps 重绘全屏，等于每秒凭空造几十 MB 位图。
+    static uint64_t lastDrawMs = 0;
+    const double targetFPS = config.adaptiveFrameRate ? 60.0 : MAX((double)config.targetFrameRate, 20.0);
+    const uint64_t interval = (uint64_t)(1000.0 / targetFPS);
+    if (now - lastDrawMs < interval) return;
+
+    // 没有可画对象就跳过重绘：这是内存曲线归零的关键一步。
+    const PEFrame *drawnFrame = [self currentFrame];
+    if (drawnFrame && drawnFrame->actorCount > 0) {
+        lastDrawMs = now;
+        [_espView setNeedsDisplay];
+    }
 
     if (now - _lastMenuUpdateMs > 900) {
         _lastMenuUpdateMs = now;
