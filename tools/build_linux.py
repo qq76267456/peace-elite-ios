@@ -131,6 +131,7 @@ def main(argv=None):
         obj_dir = out_dir / "obj" / arch
         obj_dir.mkdir(parents=True, exist_ok=True)
         objects = []
+        failures = []
         for source in sources_list:
             obj = obj_dir / (source.stem + ".o")
             command = compile_command(source, arch, sdk, args.min_ios, obj)
@@ -141,8 +142,12 @@ def main(argv=None):
             result = subprocess.run(command)
             if result.returncode != 0:
                 print(f"[失败] {arch} 编译 {source.name} 退出码 {result.returncode}")
-                return 1
+                failures.append(source.name)
             objects.append(obj)
+
+        if failures:
+            print(f"[汇总] {arch} 有 {len(failures)} 个文件编译失败：{failures}（一次列全，便于一起修）")
+            return 1
 
         thin = out_dir / f"PeaceEliteTweak.{arch}"
         link = link_command(arch, sdk, args.min_ios, objects, thin)
