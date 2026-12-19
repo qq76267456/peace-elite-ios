@@ -61,7 +61,9 @@ def compile_command(source, arch, sdk, min_ios, obj):
     return [*compiler, *common_flags(arch, sdk, min_ios), "-c", str(source), "-o", str(obj)]
 
 
-def link_command(arch, sdk, min_ios, objects, output, install_name, segprots, fixup_chains=False):
+def link_command(arch, sdk, min_ios, objects, output, install_name, segprots,
+                 fixup_chains=False, frameworks=None):
+    frameworks = FRAMEWORKS if frameworks is None else frameworks
     command = ["clang++", *common_flags(arch, sdk, min_ios), "-fuse-ld=lld",
                "-dynamiclib", "-install_name", install_name,
                "-current_version", "1.0.0", "-compatibility_version", "1.0.0",
@@ -73,7 +75,7 @@ def link_command(arch, sdk, min_ios, objects, output, install_name, segprots, fi
         # 交叉链接产物在设备 dyld 上"装载即退"时，这一步是最常见的解药。
         command += ["-Wl,-no_fixup_chains"]
     command += [*[str(path) for path in objects]]
-    for framework in FRAMEWORKS:
+    for framework in frameworks:
         command += ["-framework", framework]
     command += ["-o", str(output)]
     return command
@@ -149,6 +151,8 @@ def main(argv=None):
     parser.add_argument("--install-name", default=INSTALL_NAME)
     parser.add_argument("--sign", action="store_true", help="产出后补 ad-hoc 签名")
     parser.add_argument("--fixup-chains", action="store_true", help="保留 chained fixups（默认关闭）")
+    parser.add_argument("--frameworks", default="default",
+                        help="framework 列表，逗号分隔；none 表示只链 libSystem")
     args = parser.parse_args(argv)
 
     sdk = Path(args.sdk)
@@ -201,8 +205,10 @@ def main(argv=None):
             return 1
 
         thin = out_dir / f"{args.name}.{arch}"
+        fw = [] if args.frameworks == "none" else (
+            FRAMEWORKS if args.frameworks == "default" else args.frameworks.split(","))
         link = link_command(arch, sdk, args.min_ios, objects, thin, args.install_name,
-                            segprots, args.fixup_chains)
+                            segprots, args.fixup_chains, fw)
         print("$ " + " ".join(link))
         if args.dry_run:
             continue
