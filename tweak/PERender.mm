@@ -84,8 +84,8 @@ Bounds CharacterBounds(const PEFrame *frame, const PEActor &actor, CGSize size, 
     }
     if (points >= 4) {
         // 骨骼包围盒偏窄，按肩宽/头高外扩到身体轮廓。
-        const CGFloat width = std::max(maxX - minX, 12.f) * 1.28f;
-        const CGFloat height = std::max(maxY - minY, 20.f) * 1.08f;
+        const CGFloat width = std::max(maxX - minX, 12.0) * 1.28;
+        const CGFloat height = std::max(maxY - minY, 20.0) * 1.08;
         const CGFloat centerX = (minX + maxX) * .5f;
         const CGFloat headPad = height * .06f;
         bounds.rect = CGRectMake(centerX - width * .5f, minY - headPad, width, height + headPad * 2.f);
@@ -211,7 +211,7 @@ void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *f
 {
     if (!ctx || !view || !frame || !config) return;
     const uint64_t startedMs = PEMonotonicMs();
-    const CGFloat scale = std::max(config.playerDrawScale, .5f);
+    const CGFloat scale = std::max((CGFloat)config.playerDrawScale, (CGFloat).5);
     const CGPoint crosshair = CGPointMake(size.width * .5f, size.height * .5f);
     g_Stats.actorsDrawn = 0;
     g_Stats.lootDrawn = 0;
@@ -350,7 +350,7 @@ void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *f
                 if (actor.bonesValid) {
                     const PEVec2 head = PEWorldToScreen(frame, actor.bones[0], size);
                     if (head.valid) {
-                        const CGFloat radius = std::max(5.f, rect.size.height * .055f);
+                        const CGFloat radius = std::max((CGFloat)5.0, rect.size.height * .055);
                         CGContextSetStrokeColorWithColor(ctx, ColorOf(config.colorBone, .8).CGColor);
                         CGContextSetLineWidth(ctx, 1.2);
                         CGContextStrokeEllipseInRect(ctx, CGRectMake(head.x - radius, head.y - radius,
@@ -435,7 +435,7 @@ void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *f
     // ---- 雷达 ----
     if (config.showRadar) {
         const CGPoint center = CGPointMake(config.radarX * size.width, config.radarY * size.height);
-        const CGFloat radius = config.radarRadius * std::max(config.radarScale, .4f);
+        const CGFloat radius = config.radarRadius * std::max((CGFloat)config.radarScale, (CGFloat).4);
         CGContextSetFillColorWithColor(ctx, [UIColor colorWithWhite:0 alpha:.32].CGColor);
         CGContextFillEllipseInRect(ctx, CGRectMake(center.x - radius, center.y - radius, radius * 2, radius * 2));
         CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1 alpha:.35].CGColor);
@@ -517,7 +517,7 @@ void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *f
                              : kind->category == 7 ? [UIColor colorWithRed:1 green:.5 blue:.3 alpha:.95]
                              : [UIColor colorWithWhite:1 alpha:.85];
             DrawText(view, [NSString stringWithUTF8String:kind->label], CGPointMake(screen.x, screen.y),
-                     10 * std::max(config.lootDrawScale, .6f), color, NSTextAlignmentCenter, YES);
+                      10 * std::max((CGFloat)config.lootDrawScale, (CGFloat).6), color, NSTextAlignmentCenter, YES);
             if (kind->category == 7 && config.showProjectileTrajectory && actor.hasVelocity) {
                 // 抛物线预测：重力按 980 cm/s²，取 1.2 秒。
                 BOOL first = YES;
@@ -539,7 +539,7 @@ void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *f
             }
             if (config.showLootDistance) {
                 DrawText(view, [NSString stringWithFormat:@"%.0fm", meters], CGPointMake(screen.x, screen.y + 11),
-                         9 * std::max(config.lootDrawScale, .6f), [UIColor colorWithWhite:1 alpha:.6],
+                          9 * std::max((CGFloat)config.lootDrawScale, (CGFloat).6), [UIColor colorWithWhite:1 alpha:.6],
                          NSTextAlignmentCenter, NO);
             }
             ++g_Stats.lootDrawn;
@@ -547,10 +547,10 @@ void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *f
 
         if (config.showLootList && entries.size() > 0) {
             std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.meters < b.meters; });
-            const CGFloat fontSize = 10.f * std::max(config.lootListScale, .6f);
+            const CGFloat fontSize = 10.0 * std::max((CGFloat)config.lootListScale, (CGFloat).6);
             CGFloat x = config.lootListX * size.width;
-            x = std::min(x - 110.f, size.width - 116.f);
-            x = std::max(x, 4.f);
+            x = std::min(x - 110.0, size.width - 116.0);
+            x = std::max(x, 4.0);
             CGFloat y = config.lootListY * size.height;
             const size_t limit = std::min<size_t>(entries.size(), 12);
             for (size_t i = 0; i < limit; ++i) {
@@ -674,7 +674,7 @@ void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *f
     // ---- 绘制预览：人物轮廓示意（对应独立角色预览页）----
     if (config.showDrawingPreview) {
         const CGPoint center = CGPointMake(config.drawingPreviewX * size.width, config.drawingPreviewY * size.height);
-        const CGFloat height = 120.f * std::max(config.drawingPreviewScale, .4f);
+        const CGFloat height = 120.0 * std::max((CGFloat)config.drawingPreviewScale, (CGFloat).4);
         const CGFloat width = height * .38f;
         const CGRect figure = CGRectMake(center.x - width * .5f, center.y - height * .5f, width, height);
         CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1 alpha:.5].CGColor);
