@@ -75,9 +75,12 @@ double PEResidentMB(void)
         if (CGRectContainsPoint(self.ballView.bounds, ballPoint)) return self.ballView;
     }
     if (self.menuVisible && self.menuView && !self.menuView.hidden) {
-        // 菜单显示时只让菜单区域吃掉触摸，其它区域继续发给游戏。
-        if (CGRectContainsPoint(self.menuView.frame, point))
-            return [super hitTest:point withEvent:event];
+        // 菜单带 scale transform，frame 是包围盒（比可见卡片大一圈），
+        // 用 frame 判命中会把卡片外的透明区域也截住，公告的 X 就点不到。
+        // 改成 pointInside（认 transform）+ 递归 hitTest（透明处返回 nil 继续穿透）。
+        const CGPoint menuPoint = [self.menuView convertPoint:point fromView:self];
+        if ([self.menuView pointInside:menuPoint withEvent:event])
+            return [self.menuView hitTest:menuPoint withEvent:event];
         return nil;
     }
     return nil;   // 触摸穿透
