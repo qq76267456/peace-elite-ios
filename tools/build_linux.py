@@ -33,7 +33,7 @@ INSTALL_NAME = "@executable_path/Frameworks/PeaceEliteTweak.dylib"
 
 
 def sources(srcdir):
-    return sorted([*srcdir.glob("*.mm"), *srcdir.glob("*.m")])
+    return sorted([*srcdir.glob("*.mm"), *srcdir.glob("*.m"), *srcdir.glob("*.c")])
 
 
 def common_flags(arch, sdk, min_ios):
@@ -53,19 +53,26 @@ def common_flags(arch, sdk, min_ios):
 def compile_command(source, arch, sdk, min_ios, obj):
     if source.suffix == ".mm":
         compiler = ["clang++", "-std=gnu++20"]
+    elif source.suffix == ".c":
+        flags = [f for f in common_flags(arch, sdk, min_ios) if f != "-fobjc-arc"]
+        return [*["clang"], *["-std=gnu11"], *flags, "-c", str(source), "-o", str(obj)]
     else:
         compiler = ["clang", "-std=gnu11"]
     return [*compiler, *common_flags(arch, sdk, min_ios), "-c", str(source), "-o", str(obj)]
 
 
-def link_command(arch, sdk, min_ios, objects, output, install_name, segprots):
+def link_command(arch, sdk, min_ios, objects, output, install_name, segprots, fixup_chains=False):
     command = ["clang++", *common_flags(arch, sdk, min_ios), "-fuse-ld=lld",
                "-dynamiclib", "-install_name", install_name,
                "-current_version", "1.0.0", "-compatibility_version", "1.0.0",
                # 交叉链接时 lld 会给段打 SG_PROTECTED_VERSION_1 / SG_FVMLIB 这类主程序标志，
                # 注入型 dylib 带着它们在 iOS 15+ 上会被 dyld 特殊对待，这里显式关掉。
-               *segprots,
-               *[str(path) for path in objects]]
+               *segprots]
+    if not fixup_chains:
+        # 关掉 chained fixups，退回传统 LC_DYLD_INFO_ONLY 绑定表。
+        # 交叉链接产物在设备 dyld 上"装载即退"时，这一步是最常见的解药。
+        command += ["-Wl,-no_fixup_chains"]
+    command += [*[str(path) for path in objects]]
     for framework in FRAMEWORKS:
         command += ["-framework", framework]
     command += ["-o", str(output)]
@@ -141,6 +148,7 @@ def main(argv=None):
     parser.add_argument("--name", default="PeaceEliteTweak", help="产物名，默认 PeaceEliteTweak")
     parser.add_argument("--install-name", default=INSTALL_NAME)
     parser.add_argument("--sign", action="store_true", help="产出后补 ad-hoc 签名")
+    parser.add_argument("--fixup-chains", action="store_true", help="保留 chained fixups（默认关闭）")
     args = parser.parse_args(argv)
 
     sdk = Path(args.sdk)
@@ -193,7 +201,8 @@ def main(argv=None):
             return 1
 
         thin = out_dir / f"{args.name}.{arch}"
-        link = link_command(arch, sdk, args.min_ios, objects, thin, args.install_name, segprots)
+        link = link_command(arch, sdk, args.min_ios, objects, thin, args.install_name,
+                            segprots, args.fixup_chains)
         print("$ " + " ".join(link))
         if args.dry_run:
             continue
