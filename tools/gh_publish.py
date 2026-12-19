@@ -113,8 +113,9 @@ def upload_files(token, owner, repo, files, branch="main"):
     return ok == len(files)
 
 
-def dispatch(token, owner, repo, branch="main"):
-    url = f"{API}/repos/{owner}/{repo}/actions/workflows/{WORKFLOW}/dispatches"
+def dispatch(token, owner, repo, branch="main", workflow=None):
+    workflow = workflow or WORKFLOW
+    url = f"{API}/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches"
     status, body, _ = request("POST", url, token, {"ref": branch})
     if status in (201, 204):
         log("[构建] 已触发 workflow")
@@ -123,21 +124,31 @@ def dispatch(token, owner, repo, branch="main"):
     return False
 
 
-def wait_run(token, owner, repo, timeout=1500, interval=15):
+def latest_run_id(token, owner, repo):
+    status, body, _ = request("GET", f"{API}/repos/{owner}/{repo}/actions/runs?per_page=1", token)
+    if status == 200 and body.get("workflow_runs"):
+        return body["workflow_runs"][0]["id"]
+    return 0
+
+
+def wait_run(token, owner, repo, baseline_id=0, timeout=2400, interval=20):
+    """只认 dispatch 之后新建的 run，避开历史那条 cancelled。"""
     url = f"{API}/repos/{owner}/{repo}/actions/runs?event=workflow_dispatch&per_page=5"
     deadline = time.time() + timeout
     run_id = None
     while time.time() < deadline:
         status, body, _ = request("GET", url, token)
         if status == 200:
-            runs = body.get("workflow_runs", [])
-            if runs:
-                latest = runs[0]
+            for candidate in body.get("workflow_runs", []):
+                if candidate["id"] <= baseline_id:
+                    continue
                 if run_id is None:
-                    run_id = latest["id"]
-                    log(f"[构建] run #{latest['run_number']} id={run_id} status={latest['status']}")
-                state = latest.get("status")
-                conclusion = latest.get("conclusion")
+                    run_id = candidate["id"]
+                    log(f"[构建] run #{candidate['run_number']} id={run_id} status={candidate['status']}")
+                if candidate["id"] != run_id:
+                    continue
+                state = candidate.get("status")
+                conclusion = candidate.get("conclusion")
                 log(f"[构建] {state}/{conclusion}")
                 if state == "completed":
                     return run_id if conclusion == "success" else None
@@ -197,6 +208,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="把 ios-port 推到 GitHub 并跑 macOS runner")
     parser.add_argument("--repo", default="peace-elite-ios")
     parser.add_argument("--branch", default="main")
+    parser.add_argument("--workflow", default=WORKFLOW, help="要触发的 workflow 文件名")
     parser.add_argument("--token", default=os.environ.get("GH_TOKEN", ""))
     parser.add_argument("--public", action="store_true", help="建公开仓库（Actions 免费额度更宽）")
     parser.add_argument("--dry-run", action="store_true")
@@ -235,9 +247,10 @@ def main(argv=None):
     if args.skip_build:
         return 0
 
-    if not dispatch(token, owner, args.repo, args.branch):
+    baseline = latest_run_id(token, owner, args.repo)
+    if not dispatch(token, owner, args.repo, args.branch, args.workflow):
         return 1
-    run_id = wait_run(token, owner, args.repo)
+    run_id = wait_run(token, owner, args.repo, baseline)
     if not run_id:
         log("构建未成功，检查 Actions 日志")
         return 1
