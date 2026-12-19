@@ -188,7 +188,9 @@
     self.bunnyHopY = .80f;
 
     self.showMenu = YES;
-    self.preventCapture = YES;
+    // 防录屏会把整屏内容喂进 secure 私有画布，日志里它一应用就 +52 MB，
+    // 所以在游戏里默认保持关闭；菜单里可随时打开。
+    self.preventCapture = NO;
     self.menuToggleMode = 0;
     self.showAimBall = YES;
     self.showAimFovCircle = YES;
