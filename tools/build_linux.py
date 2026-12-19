@@ -19,6 +19,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codesign_adhoc  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 TWEAK = ROOT / "tweak"
 FAT_MAGIC = 0xCAFEBABE
@@ -29,8 +32,8 @@ FRAMEWORKS = ["Foundation", "UIKit", "CoreGraphics", "CoreMotion", "QuartzCore",
 INSTALL_NAME = "@executable_path/Frameworks/PeaceEliteTweak.dylib"
 
 
-def sources():
-    return sorted([*TWEAK.glob("*.mm"), *TWEAK.glob("*.m")])
+def sources(srcdir):
+    return sorted([*srcdir.glob("*.mm"), *srcdir.glob("*.m")])
 
 
 def common_flags(arch, sdk, min_ios):
@@ -55,15 +58,39 @@ def compile_command(source, arch, sdk, min_ios, obj):
     return [*compiler, *common_flags(arch, sdk, min_ios), "-c", str(source), "-o", str(obj)]
 
 
-def link_command(arch, sdk, min_ios, objects, output):
+def link_command(arch, sdk, min_ios, objects, output, install_name, segprots):
     command = ["clang++", *common_flags(arch, sdk, min_ios), "-fuse-ld=lld",
-               "-dynamiclib", "-install_name", INSTALL_NAME,
+               "-dynamiclib", "-install_name", install_name,
                "-current_version", "1.0.0", "-compatibility_version", "1.0.0",
+               # 交叉链接时 lld 会给段打 SG_PROTECTED_VERSION_1 / SG_FVMLIB 这类主程序标志，
+               # 注入型 dylib 带着它们在 iOS 15+ 上会被 dyld 特殊对待，这里显式关掉。
+               *segprots,
                *[str(path) for path in objects]]
     for framework in FRAMEWORKS:
         command += ["-framework", framework]
     command += ["-o", str(output)]
     return command
+
+
+def fix_segment_flags(path):
+    """清掉段上的 SG_HIGHVM/SG_FVMLIB/SG_PROTECTED_VERSION_1，标准 dylib 段 flags 应为 0。"""
+    data = bytearray(path.read_bytes())
+    ncmds, sizeofcmds = struct.unpack_from("<II", data, 16)
+    off = 32
+    touched = []
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == 0x19:
+            name = data[off + 8: off + 24].split(b"\x00")[0].decode()
+            flags = struct.unpack_from("<I", data, off + 68)[0]
+            cleaned = flags & ~0xB
+            if cleaned != flags:
+                struct.pack_into("<I", data, off + 68, cleaned)
+                touched.append(f"{name}:0x{flags:X}->0x{cleaned:X}")
+        off += cmdsize
+    if touched:
+        path.write_bytes(bytes(data))
+        print(f"[段] {path.name} 清标志 {', '.join(touched)}")
 
 
 def make_fat(slices, output):
@@ -110,6 +137,10 @@ def main(argv=None):
     parser.add_argument("--min-ios", default="15.0")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--srcdir", default=str(TWEAK), help="源码目录，默认 tweak/")
+    parser.add_argument("--name", default="PeaceEliteTweak", help="产物名，默认 PeaceEliteTweak")
+    parser.add_argument("--install-name", default=INSTALL_NAME)
+    parser.add_argument("--sign", action="store_true", help="产出后补 ad-hoc 签名")
     args = parser.parse_args(argv)
 
     sdk = Path(args.sdk)
@@ -122,10 +153,21 @@ def main(argv=None):
 
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
+    src_dir = Path(args.srcdir)
+    if not src_dir.is_dir():
+        print(f"源码目录不存在：{src_dir}")
+        return 2
     # 默认只出 arm64：ld64.lld 尚不支持 arm64e 的 authenticated-pointer 重定位，
     # arm64e 设备（A12 以上）同样可以加载 arm64 切片，注入后再由 TrollStore 重签。
     arches = args.arch or ["arm64"]
-    sources_list = sources()
+    sources_list = sources(src_dir)
+    if not sources_list:
+        print(f"源码目录里没有 .m/.mm：{src_dir}")
+        return 2
+    segprots = ["-segprot", "__TEXT", "r-x", "r-x",
+                "-segprot", "__DATA_CONST", "rw-", "rw-",
+                "-segprot", "__DATA", "rw-", "rw-",
+                "-segprot", "__LINKEDIT", "r--", "r--"]
     print(f"[源文件] {len(sources_list)} 个：{[s.name for s in sources_list]}")
     slices = []
 
@@ -151,8 +193,8 @@ def main(argv=None):
             print(f"[汇总] {arch} 有 {len(failures)} 个文件编译失败：{failures}（一次列全，便于一起修）")
             return 1
 
-        thin = out_dir / f"PeaceEliteTweak.{arch}"
-        link = link_command(arch, sdk, args.min_ios, objects, thin)
+        thin = out_dir / f"{args.name}.{arch}"
+        link = link_command(arch, sdk, args.min_ios, objects, thin, args.install_name, segprots)
         print("$ " + " ".join(link))
         if args.dry_run:
             continue
@@ -160,6 +202,7 @@ def main(argv=None):
         if result.returncode != 0:
             print(f"[失败] {arch} 链接退出码 {result.returncode}")
             return 1
+        fix_segment_flags(thin)
         info = thin_arch(thin)
         print(f"[产物] {thin.name} cputype={info[0]} cpusubtype={info[1]} 字节={thin.stat().st_size}")
         slices.append(thin)
@@ -167,12 +210,17 @@ def main(argv=None):
     if args.dry_run:
         return 0
 
-    target = out_dir / "PeaceEliteTweak.dylib"
+    target = out_dir / f"{args.name}.dylib"
     if len(slices) == 1:
         shutil.copyfile(slices[0], target)
     else:
         make_fat(slices, target)
     print(f"[fat] {target} 字节={target.stat().st_size}")
+
+    if args.sign:
+        fix_segment_flags(target)
+        if not codesign_adhoc.sign(target, args.install_name):
+            return 1
 
     for tool in ("file", "llvm-objdump"):
         located = shutil.which(tool)
