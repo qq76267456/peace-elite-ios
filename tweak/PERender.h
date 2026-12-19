@@ -8,10 +8,6 @@
 #import "PEConfig.h"
 #import "PEAim.h"
 
-// 单帧绘制入口。view 用于取 UIKit 文字绘制能力，ctx 为覆盖层当前上下文。
-void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *frame,
-                   PEConfig *config, PEAimController *aim);
-
 // 帧率/耗时统计，供菜单显示。
 typedef struct {
     float framesPerSecond;
@@ -21,4 +17,16 @@ typedef struct {
     int lootDrawn;
 } PERenderStats;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// 单帧绘制入口。view 用于取 UIKit 文字绘制能力，ctx 为覆盖层当前上下文。
+void PERenderFrame(CGContextRef ctx, CGSize size, UIView *view, const PEFrame *frame,
+                   PEConfig *config, PEAimController *aim);
+
 PERenderStats PERenderLastStats(void);
+
+#ifdef __cplusplus
+}
+#endif
