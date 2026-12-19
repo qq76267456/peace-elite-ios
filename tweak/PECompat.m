@@ -1,4 +1,4 @@
-﻿#import "PECompat.h"
+#import "PECompat.h"
 #include <os/lock.h>
 #include <pthread.h>
 #include <fcntl.h>
@@ -13,16 +13,48 @@ static const NSUInteger kPELogLimit = 256 * 1024;
 
 // 逐行落盘用的裸 fd：走 open/write，不经过 ObjC，
 // 这样崩溃信号处理里也能安全写同一份日志。
+//
+// 关键：游戏进程带沙箱，写不进 /var/mobile/Library/Preferences。
+// 只有它自己的容器（getenv("HOME")）一定有写权限，所以 HOME 下的
+// Documents / tmp 放在最前面，全局 Preferences 作为兜底候选。
 static int g_PELogFd = -1;
-static const char *kPELogDirectory = "/var/mobile/Library/Preferences/com.gtq.peaceelite";
-static const char *kPELogFilePath = "/var/mobile/Library/Preferences/com.gtq.peaceelite/peace-elite.log";
+static char g_PELogPath[1024] = {0};
 
 static int PELogDescriptor(void)
 {
     if (g_PELogFd >= 0) return g_PELogFd;
-    mkdir(kPELogDirectory, 0755);
-    g_PELogFd = open(kPELogFilePath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+    char directories[3][1024];
+    int count = 0;
+    const char *home = getenv("HOME");
+    if (home) {
+        snprintf(directories[count++], sizeof(directories[0]), "%s/Documents", home);
+        snprintf(directories[count++], sizeof(directories[0]), "%s/tmp", home);
+    }
+    snprintf(directories[count++], sizeof(directories[0]),
+             "/var/mobile/Library/Preferences/com.gtq.peaceelite");
+
+    for (int i = 0; i < count; ++i) {
+        mkdir(directories[i], 0755);
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/peace-elite.log", directories[i]);
+        const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) continue;
+        // 单份日志超过 4MB 就清空，避免长期运行把容器撑爆。
+        struct stat info = {0};
+        if (fstat(fd, &info) == 0 && info.st_size > 4 * 1024 * 1024)
+            ftruncate(fd, 0);
+        g_PELogFd = fd;
+        snprintf(g_PELogPath, sizeof(g_PELogPath), "%s", path);
+        break;
+    }
     return g_PELogFd;
+}
+
+const char *PELogFilePath(void)
+{
+    PELogDescriptor();
+    return g_PELogPath[0] ? g_PELogPath : "";
 }
 
 static void PELogRawWrite(const char *text, size_t length)
@@ -103,6 +135,9 @@ void PECrashHandlerInstall(void)
     stack.ss_size = sizeof(alternateStack);
     sigaltstack(&stack, NULL);
 
+    // 提前把日志 fd 打开：崩溃发生时权限/路径都已经验证过，只做 write。
+    PELogDescriptor();
+
     struct sigaction action = {0};
     action.sa_sigaction = PESignalHandler;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -134,11 +169,14 @@ NSString *PEPreferencesDirectory(void)
     static NSString *directory = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSArray<NSString *> *candidates = @[
-            @"/var/mobile/Library/Preferences/com.gtq.peaceelite",
-            [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
-                stringByAppendingPathComponent:@"com.gtq.peaceelite"],
-        ];
+        // 容器 Documents 优先：带沙箱的游戏进程只有自己容器内可靠可写。
+        // 全局 Preferences 放在最后当兜底（TrollStore 环境下部分进程能写）。
+        NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        if (documents.length)
+            [candidates addObject:[documents stringByAppendingPathComponent:@"com.gtq.peaceelite"]];
+        [candidates addObject:[NSTemporaryDirectory() stringByAppendingPathComponent:@"com.gtq.peaceelite"]];
+        [candidates addObject:@"/var/mobile/Library/Preferences/com.gtq.peaceelite"];
         NSFileManager *fm = [NSFileManager defaultManager];
         for (NSString *candidate in candidates) {
             if ([fm createDirectoryAtPath:candidate withIntermediateDirectories:YES attributes:nil error:nil]) {
