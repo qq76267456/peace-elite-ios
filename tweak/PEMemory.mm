@@ -4,7 +4,6 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
-#include <mach/mach_vm.h>
 #include <string>
 #include <vector>
 
@@ -17,17 +16,17 @@ struct Mapping {
 
 bool EnumerateRegions(std::vector<Mapping> &out)
 {
-    mach_vm_address_t address = 0;
+    vm_address_t address = 0;
     while (true) {
-        mach_vm_size_t size = 0;
+        vm_size_t size = 0;
         vm_region_submap_info_data_64_t info{};
         mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        uint32_t depth = 0;
-        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth,
-                                                  (vm_region_recurse_info_t)&info, &count);
+        natural_t depth = 0;
+        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &address, &size, &depth,
+                                                (vm_region_recurse_info_t)&info, &count);
         if (kr != KERN_SUCCESS) break;
         if (!info.is_submap && (info.protection & VM_PROT_READ))
-            out.push_back({address, address + size});
+            out.push_back({(uint64_t)address, (uint64_t)address + (uint64_t)size});
         address += size;
     }
     return !out.empty();
@@ -101,18 +100,20 @@ bool PEMRangeReadable(uint64_t address, size_t size)
 {
     if (!address || !size) return false;
     if (address + size < address) return false; // 溢出
-    mach_vm_address_t regionAddress = address;
-    mach_vm_size_t regionSize = 0;
+    vm_address_t regionAddress = (vm_address_t)address;
+    vm_size_t regionSize = 0;
     vm_region_submap_info_data_64_t info{};
     mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-    uint32_t depth = 0;
+    natural_t depth = 0;
     while (true) {
-        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &regionAddress, &regionSize,
-                                                  &depth, (vm_region_recurse_info_t)&info, &count);
+        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &regionAddress, &regionSize,
+                                                &depth, (vm_region_recurse_info_t)&info, &count);
         if (kr != KERN_SUCCESS) return false;
         if (info.is_submap) { ++depth; continue; }
         if (!(info.protection & VM_PROT_READ)) return false;
-        return address >= regionAddress && address + size <= regionAddress + regionSize;
+        const uint64_t start = (uint64_t)regionAddress;
+        const uint64_t end = start + (uint64_t)regionSize;
+        return address >= start && address + size <= end;
     }
 }
 
@@ -130,16 +131,17 @@ int PEMRead(uint64_t address, void *buffer, size_t size)
         size_t done = 0;
         while (done < size) {
             uint64_t current = address + done;
-            mach_vm_address_t regionAddress = current;
-            mach_vm_size_t regionSize = 0;
+            vm_address_t regionAddress = (vm_address_t)current;
+            vm_size_t regionSize = 0;
             vm_region_submap_info_data_64_t info{};
             mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-            uint32_t depth = 0;
-            kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &regionAddress, &regionSize,
-                                                      &depth, (vm_region_recurse_info_t)&info, &count);
+            natural_t depth = 0;
+            kern_return_t kr = vm_region_recurse_64(mach_task_self(), &regionAddress, &regionSize,
+                                                    &depth, (vm_region_recurse_info_t)&info, &count);
             if (kr != KERN_SUCCESS || !(info.protection & VM_PROT_READ)) return (int)done;
-            const uint64_t regionEnd = regionAddress + regionSize;
-            if (current < regionAddress || current >= regionEnd) return (int)done;
+            const uint64_t regionStart = (uint64_t)regionAddress;
+            const uint64_t regionEnd = regionStart + (uint64_t)regionSize;
+            if (current < regionStart || current >= regionEnd) return (int)done;
             const size_t chunk = (size_t)std::min<uint64_t>(regionEnd - current, size - done);
             vm_size_t received = 0;
             kr = vm_read_overwrite(mach_task_self(), (vm_address_t)current, chunk,
