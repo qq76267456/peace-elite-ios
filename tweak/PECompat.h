@@ -19,6 +19,14 @@ extern "C" {
 void PELog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void PELogFlushToFile(void);
 
+// 诊断阶段标记：写到 stderr 的同时立刻 append 到磁盘日志，
+// 保证"崩溃前最后一行"一定留在文件里，适合抓 8 秒后那种喷发式退出。
+void PELogPhase(const char *phase);
+
+// 安装 SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE/SIGTRAP 兜底：
+// 崩溃时把信号名与故障地址写进同一个日志文件，再退出。
+void PECrashHandlerInstall(void);
+
 // 终端页读取：返回当前环形缓冲的全部文本（自动加锁拷贝）。
 NSString *PELogSnapshot(void);
 
