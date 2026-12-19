@@ -55,6 +55,10 @@ uint64_t PEMScanPattern(const PEImage *image, const char *pattern);
 // 同一匹配的第 index 个结果（用于列举候选）。
 uint64_t PEMScanPatternNth(const PEImage *image, const char *pattern, unsigned index);
 
+// 取 __DATA 段的运行期范围：GWorld / GNames 这类全局都落在这里，
+// 校准扫描只看这一段，避免把 __TEXT 的几 MB 代码也读一遍。
+bool PEMDataSegmentRange(const PEImage *image, uint64_t *start, uint64_t *end);
+
 // ARM64 指令解码：ADRP 的目标页地址；紧随其后的 LDR/ADD immediate 目标。
 uint64_t PEMDecodeAdrp(uint32_t instruction, uint64_t pc);
 uint64_t PEMDecodeLdrOrAdd(uint64_t adrpPage, uint32_t instruction);
