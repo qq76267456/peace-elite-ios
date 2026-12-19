@@ -6,6 +6,7 @@
 #import "PEMenu.h"
 #import "PEEngine.h"
 #import "PEHID.h"
+#import "PEOffsets.h"
 
 #include <mutex>
 
