@@ -9,10 +9,22 @@
 #import "PEOffsets.h"
 
 #include <mutex>
+#include <mach/mach.h>
 
 namespace {
 constexpr int kBufferCount = 3;
 constexpr int kSampleIntervalMs = 8;   // ≈120Hz 采样，与 Android 采样节奏一致
+
+// 物理占用（含 GPU 映射页）：jetsam 看的就是这个值，
+// 8 秒后退的场合必须每秒记一次才知道是不是被内存带走。
+double PEResidentMB(void)
+{
+    task_vm_info_data_t info = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (double)info.phys_footprint / (1024.0 * 1024.0);
+}
 }
 
 @interface PEEspView : UIView
@@ -224,8 +236,51 @@ constexpr int kSampleIntervalMs = 8;   // ≈120Hz 采样，与 Android 采样�
     // 让游戏窗口取回键盘响应权，覆盖层只关心触摸。
     [host makeKeyAndVisible];
 
-    if (config.preventCapture) [self applyCapturePrevention];
+    _installed = YES;
+    PELog("[覆盖层] 已安装：窗口 %.0fx%.0f 菜单宽度 %.0f", screenBounds.size.width,
+          screenBounds.size.height, menuWidth);
+    PELog("[引擎] %s", PEEngineDiagnostics());
+    PELog("[触摸] %s", PEHIDDiagnostics());
+    PELogPhase("层1 UI 完成");
+    PELog("[内存] 层1 %.1f MB", PEResidentMB());
+    [self scheduleStagedStartup];
+}
 
+// 把采样、重绘、防录屏拆到三个时间点分段拉起：
+// 每一层单独留阶段行和内存读数，崩在哪一层就不再靠猜。
+- (void)scheduleStagedStartup
+{
+    __weak PEOverlay *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+        PEOverlay *strong = weakSelf;
+        if (!strong || !strong->_installed) return;
+        PELogPhase("层2 采样线程启动");
+        PELog("[内存] 层2 %.1f MB", PEResidentMB());
+        [strong startSampling];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3000 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+        PEOverlay *strong = weakSelf;
+        if (!strong || !strong->_installed) return;
+        PELogPhase("层3 显示链启动");
+        PELog("[内存] 层3 %.1f MB", PEResidentMB());
+        [strong startDisplayLink];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4500 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+        PEOverlay *strong = weakSelf;
+        if (!strong || !strong->_installed) return;
+        PELogPhase("层4 防录屏");
+        if ([PEConfig shared].preventCapture) [strong applyCapturePrevention];
+        PELog("[内存] 层4 %.1f MB", PEResidentMB());
+        PELogPhase("层4 完成，全部功能在线");
+    });
+}
+
+- (void)startSampling
+{
+    if (_sampleSource) return;
     _sampleQueue = dispatch_queue_create("com.gtq.peaceelite.sample", DISPATCH_QUEUE_SERIAL);
     _sampleSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _sampleQueue);
     dispatch_source_set_timer(_sampleSource,
@@ -234,18 +289,18 @@ constexpr int kSampleIntervalMs = 8;   // ≈120Hz 采样，与 Android 采样�
                               (uint64_t)kSampleIntervalMs * NSEC_PER_MSEC / 4);
     dispatch_source_set_event_handler(_sampleSource, ^{ [self sampleOnce]; });
     dispatch_resume(_sampleSource);
+    PELog("[采样] 已启动 %d ms 周期", kSampleIntervalMs);
+}
 
+- (void)startDisplayLink
+{
+    if (_link) return;
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     if (@available(iOS 15.0, *)) {
         _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 90);
     }
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-
-    _installed = YES;
-    PELog("[覆盖层] 已安装：窗口 %.0fx%.0f 菜单宽度 %.0f", screenBounds.size.width,
-          screenBounds.size.height, menuWidth);
-    PELog("[引擎] %s", PEEngineDiagnostics());
-    PELog("[触摸] %s", PEHIDDiagnostics());
+    PELog("[渲染] 显示链已挂载");
 }
 
 - (void)applyCapturePrevention
@@ -301,6 +356,13 @@ constexpr int kSampleIntervalMs = 8;   // ≈120Hz 采样，与 Android 采样�
             std::lock_guard<std::mutex> lock(_bufferMutex);
             _publishedIndex = index;
         }
+        // 每秒一行心跳：崩溃前最后一条心跳的时间点与内存就是死因证据。
+        static uint64_t heartbeat = 0;
+        if ((++heartbeat % 125) == 0) {
+            PELog("[采样心跳] #%llu 角色=%d 内存=%.1f MB 状态=%s",
+                  (unsigned long long)heartbeat, frame->actorCount, PEResidentMB(),
+                  frame->status[0] ? frame->status : "-");
+        }
         // 采样到一半被菜单读取时，读取方拿的是 published 指针并置 busy。
     }
 }
@@ -324,6 +386,13 @@ constexpr int kSampleIntervalMs = 8;   // ≈120Hz 采样，与 Android 采样�
         }
     }
     PEConfig *config = [PEConfig shared];
+    static uint64_t renderTick = 0;
+    if ((++renderTick % 60) == 0) {
+        const PERenderStats heartbeatStats = PERenderLastStats();
+        PELog("[渲染心跳] #%llu %.0ffps 绘制=%.1fms 采样=%.1fms 内存=%.1f MB",
+              (unsigned long long)renderTick, heartbeatStats.framesPerSecond,
+              heartbeatStats.drawMs, heartbeatStats.sampleMs, PEResidentMB());
+    }
     if (config.adaptiveFrameRate == NO && config.targetFrameRate > 0) {
         static uint64_t lastDrawMs = 0;
         const uint64_t interval = (uint64_t)(1000.0 / MAX(config.targetFrameRate, 15));
