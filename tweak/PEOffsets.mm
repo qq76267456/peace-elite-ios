@@ -2,7 +2,6 @@
 #import "PEMemory.h"
 #import "PECompat.h"
 
-#include <mach/mach_vm.h>
 #include <string>
 #include <vector>
 
@@ -208,26 +207,27 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
     // 直接在数据段里找两类候选：
     //  1) 名字表：指向分块数组且索引 0 解析为 "None" 的指针。
     //  2) 世界：指向 UWorld 且能走通 Level/Actors 的指针。
-    mach_vm_address_t address = image.base;
+    vm_address_t address = (vm_address_t)image.base;
     const uint64_t imageEnd = image.base + image.size;
     while (address < imageEnd && found < capacity) {
-        mach_vm_size_t size = 0;
+        vm_size_t size = 0;
         vm_region_submap_info_data_64_t info{};
         mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        uint32_t depth = 0;
-        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth,
-                                                  (vm_region_recurse_info_t)&info, &count);
+        natural_t depth = 0;
+        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &address, &size, &depth,
+                                                (vm_region_recurse_info_t)&info, &count);
         if (kr != KERN_SUCCESS) break;
-        const uint64_t regionEnd = address + size;
+        const uint64_t regionStart = (uint64_t)address;
+        const uint64_t regionEnd = regionStart + (uint64_t)size;
         if (!info.is_submap && (info.protection & VM_PROT_WRITE) && size >= 8) {
             const size_t span = (size_t)std::min<uint64_t>(size, 64ULL * 1024 * 1024);
             std::vector<uint64_t> buffer(span / 8);
-            if (PEMRead(address, buffer.data(), buffer.size() * 8) == (int)(buffer.size() * 8)) {
+            if (PEMRead(regionStart, buffer.data(), buffer.size() * 8) == (int)(buffer.size() * 8)) {
                 for (size_t i = 0; i < buffer.size() && found < capacity; ++i) {
                     const uint64_t value = PEMUntag(buffer[i]);
                     if (!PEMValidPointer(value)) continue;
                     PEOffsetCandidate candidate{};
-                    candidate.address = address + i * 8;
+                    candidate.address = regionStart + i * 8;
                     candidate.value = value;
                     if (PEOffsetsValidateNames(value)) {
                         candidate.score += 2;
