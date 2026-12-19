@@ -10,12 +10,16 @@
 #import "PEConfig.h"
 #import "PEOffsets.h"
 #import "PEHID.h"
+#import "PEMemory.h"
 
 static void PBootOverlay(void)
 {
     @autoreleasepool {
         PELog("==== 光头强AI · 和平精英 iOS 启动 ====");
-        PELog("[引擎] 主映像基址 0x%llX", (unsigned long long)PEImageMain());
+        PEImage image = {0};
+        const bool hasImage = PEImageMain(&image);
+        PELog("[引擎] 主映像基址 0x%llX（%s）",
+              (unsigned long long)image.base, hasImage ? image.name : "未找到");
         const bool attached = PEAttach();
         PELog("[引擎] 首次连接 %s", attached ? "成功" : "待重试（采样线程会持续重连）");
         PELog("[引擎] %s", PEEngineDiagnostics());
