@@ -17,7 +17,9 @@
 #import "PEHID.h"
 #import "PEMemory.h"
 
-static const int64_t PE_BOOT_DELAY_MS = 3000;
+// 12 秒：避开游戏加载大厅资源的内存高峰（实测 8~11 秒是 phys_footprint 爬升最猛的段），
+// 等它自己落到平台期再装覆盖层，jetsam 就不会把我算进峰值里。
+static const int64_t PE_BOOT_DELAY_MS = 12000;
 
 static void PBootOverlay(void)
 {
