@@ -166,8 +166,7 @@ def main(argv=None):
         return 2
     segprots = ["-segprot", "__TEXT", "r-x", "r-x",
                 "-segprot", "__DATA_CONST", "rw-", "rw-",
-                "-segprot", "__DATA", "rw-", "rw-",
-                "-segprot", "__LINKEDIT", "r--", "r--"]
+                "-segprot", "__DATA", "rw-", "rw-"]
     print(f"[源文件] {len(sources_list)} 个：{[s.name for s in sources_list]}")
     slices = []
 
