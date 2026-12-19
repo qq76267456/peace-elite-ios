@@ -122,7 +122,9 @@ def main(argv=None):
 
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
-    arches = args.arch or ["arm64", "arm64e"]
+    # 默认只出 arm64：ld64.lld 尚不支持 arm64e 的 authenticated-pointer 重定位，
+    # arm64e 设备（A12 以上）同样可以加载 arm64 切片，注入后再由 TrollStore 重签。
+    arches = args.arch or ["arm64"]
     sources_list = sources()
     print(f"[源文件] {len(sources_list)} 个：{[s.name for s in sources_list]}")
     slices = []
