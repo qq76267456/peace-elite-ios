@@ -2,15 +2,14 @@
 # -*- coding: utf-8 -*-
 """build_linux.py - 在 Linux/CI 上用 clang + iPhoneOS SDK 交叉编译 iOS dylib。
 
-与 build_ios.py 的区别：这里把 macOS 专用的 xcrun/xcodebuild 换成交叉参数，
-适用于没有 Mac、但手上有一份 iPhoneOS SDK 的环境（例如 GitHub ubuntu runner）。
+要点：
+  * .mm 走 clang++（gnu++20），.m 走 clang（gnu11）—— 混在一起会被 clang 拒绝；
+  * 每个 arch 单独编 .o 再链接，最后拼 fat（arm64 + arm64e）；
+  * 产物未签名，注入时由 TrollFools / TrollStore 统一重签。
 
 用法：
   python3 tools/build_linux.py --sdk /path/iPhoneOS16.5.sdk --output build
-  python3 tools/build_linux.py --sdk ... --arch arm64        # 单切片
-  python3 tools/build_linux.py --sdk ... --dry-run           # 只打印命令
-
-产物：build/PeaceEliteTweak.dylib（fat，arm64 + arm64e）
+  python3 tools/build_linux.py --sdk ... --arch arm64 --dry-run
 """
 
 import argparse
@@ -34,25 +33,33 @@ def sources():
     return sorted([*TWEAK.glob("*.mm"), *TWEAK.glob("*.m")])
 
 
-def clang_command(arch, sdk, output, min_ios):
-    command = [
-        "clang++",
+def common_flags(arch, sdk, min_ios):
+    return [
         f"-target", f"{arch}-apple-ios{min_ios}",
         "-isysroot", str(sdk),
-        "-fuse-ld=lld",
-        "-std=gnu++20",
         "-fobjc-arc",
         "-O2",
         "-fvisibility=hidden",
         "-Wno-deprecated-declarations",
         "-Wno-nullability-completeness",
-        "-dynamiclib",
-        "-install_name", INSTALL_NAME,
-        "-current_version", "1.0.0",
-        "-compatibility_version", "1.0.0",
+        "-Wno-unused-command-line-argument",
         "-I", str(TWEAK),
-        *[str(path) for path in sources()],
     ]
+
+
+def compile_command(source, arch, sdk, min_ios, obj):
+    if source.suffix == ".mm":
+        compiler = ["clang++", "-std=gnu++20"]
+    else:
+        compiler = ["clang", "-std=gnu11"]
+    return [*compiler, *common_flags(arch, sdk, min_ios), "-c", str(source), "-o", str(obj)]
+
+
+def link_command(arch, sdk, min_ios, objects, output):
+    command = ["clang++", *common_flags(arch, sdk, min_ios), "-fuse-ld=lld",
+               "-dynamiclib", "-install_name", INSTALL_NAME,
+               "-current_version", "1.0.0", "-compatibility_version", "1.0.0",
+               *[str(path) for path in objects]]
     for framework in FRAMEWORKS:
         command += ["-framework", framework]
     command += ["-o", str(output)]
@@ -60,18 +67,18 @@ def clang_command(arch, sdk, output, min_ios):
 
 
 def make_fat(slices, output):
-    """把多个 thin Mach-O 拼成 fat（big-endian 头，2^14 对齐）。"""
     blobs = [path.read_bytes() for path in slices]
     header_size = 8 + 20 * len(blobs)
     offset = header_size
     entries = []
-    for path, blob in zip(slices, blobs):
+    for blob in blobs:
         offset = (offset + FAT_ALIGN_BYTES - 1) & ~(FAT_ALIGN_BYTES - 1)
         magic = struct.unpack_from("<I", blob, 0)[0]
-        is64 = magic == 0xFEEDFACF
-        format_int = struct.unpack_from("<i", blob, 4)[0]
+        if magic not in (0xFEEDFACF, 0xFEEDFACE):
+            raise SystemExit("切片不是 Mach-O")
+        cputype = struct.unpack_from("<i", blob, 4)[0]
         cpusub = struct.unpack_from("<i", blob, 8)[0]
-        entries.append((format_int, cpusub, offset, len(blob), blob))
+        entries.append((cputype, cpusub, offset, len(blob), blob))
         offset += len(blob)
     payload = bytearray(header_size)
     struct.pack_into(">II", payload, 0, FAT_MAGIC, len(entries))
@@ -83,7 +90,6 @@ def make_fat(slices, output):
         if len(payload) < slice_offset:
             payload.extend(b"\x00" * (slice_offset - len(payload)))
         payload.extend(blob)
-        assert len(payload) == slice_offset + size
     output.write_bytes(bytes(payload))
     return output
 
@@ -102,6 +108,7 @@ def main(argv=None):
     parser.add_argument("--output", default=str(ROOT / "build"))
     parser.add_argument("--arch", action="append", default=None, help="可重复：arm64 / arm64e")
     parser.add_argument("--min-ios", default="15.0")
+    parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -113,24 +120,41 @@ def main(argv=None):
         print(f"SDK 结构不对，缺少 System/Library/Frameworks：{sdk}")
         return 2
 
-    arches = args.arch or ["arm64", "arm64e"]
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
+    arches = args.arch or ["arm64", "arm64e"]
+    sources_list = sources()
+    print(f"[源文件] {len(sources_list)} 个：{[s.name for s in sources_list]}")
     slices = []
 
     for arch in arches:
+        obj_dir = out_dir / "obj" / arch
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        objects = []
+        for source in sources_list:
+            obj = obj_dir / (source.stem + ".o")
+            command = compile_command(source, arch, sdk, args.min_ios, obj)
+            print("$ " + " ".join(command))
+            if args.dry_run:
+                objects.append(obj)
+                continue
+            result = subprocess.run(command)
+            if result.returncode != 0:
+                print(f"[失败] {arch} 编译 {source.name} 退出码 {result.returncode}")
+                return 1
+            objects.append(obj)
+
         thin = out_dir / f"PeaceEliteTweak.{arch}"
-        command = clang_command(arch, sdk, thin, args.min_ios)
-        print("$ " + " ".join(str(part) for part in command))
+        link = link_command(arch, sdk, args.min_ios, objects, thin)
+        print("$ " + " ".join(link))
         if args.dry_run:
             continue
-        result = subprocess.run(command)
+        result = subprocess.run(link)
         if result.returncode != 0:
-            print(f"[失败] {arch} 编译退出码 {result.returncode}")
+            print(f"[失败] {arch} 链接退出码 {result.returncode}")
             return 1
         info = thin_arch(thin)
-        print(f"[产物] {thin.name} cputype={info[0] if info else '?'} cpusubtype={info[1] if info else '?'} "
-              f"字节={thin.stat().st_size}")
+        print(f"[产物] {thin.name} cputype={info[0]} cpusubtype={info[1]} 字节={thin.stat().st_size}")
         slices.append(thin)
 
     if args.dry_run:
@@ -143,7 +167,6 @@ def main(argv=None):
         make_fat(slices, target)
     print(f"[fat] {target} 字节={target.stat().st_size}")
 
-    # 用 file/otool 之类的工具做一次人眼校验（CI 上 file 一定有）
     for tool in ("file", "llvm-objdump"):
         located = shutil.which(tool)
         if located:
