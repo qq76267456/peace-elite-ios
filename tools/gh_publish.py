@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""gh_publish.py - 用 GitHub API（纯标准库）把 ios-port 推上去并跑 macOS runner。
+
+流程：
+  1. GET /user 校验 token，取账号名；
+  2. POST /user/repos 建私有仓库（已存在则跳过）；
+  3. 逐个文件 PUT /repos/{owner}/{repo}/contents/{path} 上传（已存在则带 sha 覆盖）；
+  4. POST .../actions/workflows/ios-build.yml/dispatches 触发构建；
+  5. 轮询 run 状态，完成后下载 artifact 解压到 build/ci/。
+
+用法：
+  set GH_TOKEN=ghp_xxx          # classic token，勾 repo + workflow
+  python tools/gh_publish.py --repo peace-elite-ios
+  python tools/gh_publish.py --repo peace-elite-ios --dry-run   # 只列清单，不联网
+  python tools/gh_publish.py --repo peace-elite-ios --skip-push # 只触发并下载
+
+退出码：0 全成功；1 有失败步骤；2 参数或环境问题。
+"""
+
+import argparse
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+API = "https://api.github.com"
+WORKFLOW = "ios-build.yml"
+SKIP_DIRS = {"build", "__pycache__", ".git", "output"}
+SKIP_SUFFIX = {".pyc", ".dSYM"}
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def collect_files():
+    rows = []
+    for path in sorted(ROOT.rglob("*")):
+        if not path.is_file():
+            continue
+        parts = set(path.relative_to(ROOT).parts[:-1])
+        if parts & SKIP_DIRS:
+            continue
+        if path.suffix in SKIP_SUFFIX:
+            continue
+        rows.append(path.relative_to(ROOT).as_posix())
+    return rows
+
+
+def request(method, url, token=None, payload=None, raw=False, accept=None):
+    data = None
+    headers = {"User-Agent": "peace-elite-ios-publisher", "Accept": accept or "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            body = response.read()
+            if raw:
+                return response.status, body, dict(response.headers)
+            return response.status, json.loads(body) if body else {}, dict(response.headers)
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")
+        return error.code, {"error": detail}, {}
+
+
+def ensure_repo(token, owner, repo, private=True):
+    status, body, _ = request("GET", f"{API}/repos/{owner}/{repo}", token)
+    if status == 200:
+        log(f"[仓库] 已存在：{owner}/{repo}")
+        return True
+    if status not in (404,):
+        log(f"[仓库] 查询异常 {status}: {body.get('error', '')[:200]}")
+        return False
+    status, body, _ = request("POST", f"{API}/user/repos", token,
+                             {"name": repo, "private": private, "auto_init": True,
+                              "description": "peace elite ios port (source only)"})
+    if status in (200, 201):
+        log(f"[仓库] 已创建：{owner}/{repo}（private={private}）")
+        time.sleep(3)
+        return True
+    log(f"[仓库] 创建失败 {status}: {body.get('error', '')[:200]}")
+    return False
+
+
+def upload_files(token, owner, repo, files, branch="main"):
+    ok = 0
+    for index, relative in enumerate(files, 1):
+        local = ROOT / relative
+        content = base64.b64encode(local.read_bytes()).decode("ascii")
+        url = f"{API}/repos/{owner}/{repo}/contents/{urllib.parse.quote(relative)}"
+        status, body, _ = request("GET", f"{url}?ref={branch}", token)
+        payload = {"message": f"add {relative}", "content": content, "branch": branch}
+        if status == 200 and isinstance(body, dict) and body.get("sha"):
+            payload["sha"] = body["sha"]
+        status, body, _ = request("PUT", url, token, payload)
+        if status in (200, 201):
+            ok += 1
+            log(f"[上传] {index}/{len(files)} {relative}")
+        else:
+            log(f"[上传] 失败 {index}/{len(files)} {relative} -> {status} {body.get('error', '')[:160]}")
+    return ok == len(files)
+
+
+def dispatch(token, owner, repo, branch="main"):
+    url = f"{API}/repos/{owner}/{repo}/actions/workflows/{WORKFLOW}/dispatches"
+    status, body, _ = request("POST", url, token, {"ref": branch})
+    if status in (201, 204):
+        log("[构建] 已触发 workflow")
+        return True
+    log(f"[构建] 触发失败 {status}: {body.get('error', '')[:200]}")
+    return False
+
+
+def wait_run(token, owner, repo, timeout=1500, interval=15):
+    url = f"{API}/repos/{owner}/{repo}/actions/runs?event=workflow_dispatch&per_page=5"
+    deadline = time.time() + timeout
+    run_id = None
+    while time.time() < deadline:
+        status, body, _ = request("GET", url, token)
+        if status == 200:
+            runs = body.get("workflow_runs", [])
+            if runs:
+                latest = runs[0]
+                if run_id is None:
+                    run_id = latest["id"]
+                    log(f"[构建] run #{latest['run_number']} id={run_id} status={latest['status']}")
+                state = latest.get("status")
+                conclusion = latest.get("conclusion")
+                log(f"[构建] {state}/{conclusion}")
+                if state == "completed":
+                    return run_id if conclusion == "success" else None
+        time.sleep(interval)
+    log("[构建] 等待超时")
+    return None
+
+
+def download_artifacts(token, owner, repo, run_id, out_dir):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    status, body, _ = request("GET", f"{API}/repos/{owner}/{repo}/actions/runs/{run_id}/artifacts", token)
+    if status != 200:
+        log(f"[下载] 列 artifacts 失败 {status}")
+        return False
+    artifacts = body.get("artifacts", [])
+    if not artifacts:
+        log("[下载] 该 run 没有 artifact")
+        return False
+    saved = []
+    for artifact in artifacts:
+        name = artifact["name"]
+        target = out_dir / f"{name}.zip"
+        status, blob, _ = request("GET", artifact["archive_download_url"], token, raw=True)
+        if status != 200:
+            log(f"[下载] {name} 失败 {status}")
+            continue
+        target.write_bytes(blob)
+        log(f"[下载] {name} -> {target} ({len(blob)} 字节)")
+        saved.append(target)
+    for archive in saved:
+        extract_nested(archive, out_dir)
+    return bool(saved)
+
+
+def extract_nested(archive, out_dir):
+    with zipfile.ZipFile(archive) as zipped:
+        for member in zipped.namelist():
+            if member.endswith("/"):
+                continue
+            data = zipped.read(member)
+            target = out_dir / Path(member).name
+            if Path(member).suffix == ".zip":
+                inner = out_dir / ("inner-" + Path(member).name)
+                inner.write_bytes(data)
+                with zipfile.ZipFile(inner) as nested:
+                    for sub in nested.namelist():
+                        if sub.endswith("/"):
+                            continue
+                        (out_dir / Path(sub).name).write_bytes(nested.read(sub))
+                log(f"[解压] 内层 {inner.name}")
+            else:
+                target.write_bytes(data)
+                log(f"[解压] {target.name} ({len(data)} 字节)")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="把 ios-port 推到 GitHub 并跑 macOS runner")
+    parser.add_argument("--repo", default="peace-elite-ios")
+    parser.add_argument("--branch", default="main")
+    parser.add_argument("--token", default=os.environ.get("GH_TOKEN", ""))
+    parser.add_argument("--public", action="store_true", help="建公开仓库（Actions 免费额度更宽）")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-push", action="store_true")
+    parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--out", default=str(ROOT / "build" / "ci"))
+    args = parser.parse_args(argv)
+
+    files = collect_files()
+    total_bytes = sum((ROOT / name).stat().st_size for name in files)
+    log(f"[清单] {len(files)} 个文件，共 {total_bytes} 字节")
+    for name in files:
+        log(f"  - {name}")
+    if args.dry_run:
+        log("[dry-run] 到此为止，未联网")
+        return 0
+
+    token = args.token.strip()
+    if not token:
+        log("缺少 token：先设置环境变量 GH_TOKEN，或给 --token")
+        return 2
+
+    status, me, _ = request("GET", f"{API}/user", token)
+    if status != 200:
+        log(f"token 校验失败 {status}: {me.get('error', '')[:200]}")
+        return 2
+    owner = me["login"]
+    log(f"[账号] {owner}")
+
+    if not args.skip_push:
+        if not ensure_repo(token, owner, args.repo, private=not args.public):
+            return 1
+        if not upload_files(token, owner, args.repo, files, args.branch):
+            return 1
+
+    if args.skip_build:
+        return 0
+
+    if not dispatch(token, owner, args.repo, args.branch):
+        return 1
+    run_id = wait_run(token, owner, args.repo)
+    if not run_id:
+        log("构建未成功，检查 Actions 日志")
+        return 1
+    if not download_artifacts(token, owner, args.repo, run_id, Path(args.out)):
+        return 1
+    log(f"产物已落到 {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
