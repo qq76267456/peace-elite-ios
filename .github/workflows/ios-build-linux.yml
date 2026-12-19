@@ -33,7 +33,6 @@ jobs:
           ls "${{ inputs.sdk_tag }}" | head
 
       - name: 交叉编译 dylib
-        working-directory: ios-port
         run: |
           python3 tools/build_linux.py \
             --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
@@ -41,7 +40,6 @@ jobs:
             --min-ios 15.0
 
       - name: 产物体检
-        working-directory: ios-port
         run: |
           file build/PeaceEliteTweak.dylib || true
           python3 tools/verify_products.py build/PeaceEliteTweak.dylib --json build/verify.json || true
@@ -51,7 +49,7 @@ jobs:
         with:
           name: peace-elite-dylib
           path: |
-            ios-port/build/PeaceEliteTweak.dylib
-            ios-port/build/PeaceEliteTweak.arm64
-            ios-port/build/PeaceEliteTweak.arm64e
-            ios-port/build/verify.json
+            build/PeaceEliteTweak.dylib
+            build/PeaceEliteTweak.arm64
+            build/PeaceEliteTweak.arm64e
+            build/verify.json
