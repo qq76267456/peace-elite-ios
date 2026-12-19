@@ -52,8 +52,11 @@ bool PEImageMain(PEImage *out)
         const struct load_command *command = (const struct load_command *)cursor;
         if (command->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
-            const uint64_t segmentEnd = out->base + segment->vmsize +
-                (segment->vmaddr - (header->flags & MH_PIE ? 0 : 0));
+            // vmaddr 是链接地址，必须叠加 slide 才是运行地址；
+            // 直接拿 vmsize 当偏移累加会让 size 变成几 GB，后续扫描会去申请巨块内存。
+            if (strncmp(segment->segname, "__PAGEZERO", 10) == 0) { cursor += command->cmdsize; continue; }
+            if (segment->vmsize == 0 || segment->vmsize > (1ULL << 32)) { cursor += command->cmdsize; continue; }
+            const uint64_t segmentEnd = (uint64_t)segment->vmaddr + out->slide + (uint64_t)segment->vmsize;
             if (segmentEnd > maxEnd) maxEnd = segmentEnd;
         }
         if (command->cmdsize == 0) break;
@@ -85,7 +88,12 @@ bool PEImageFind(const char *nameFragment, PEImage *out)
             if (command->cmdsize == 0) break;
             if (command->cmd == LC_SEGMENT_64) {
                 const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
-                const uint64_t end = out->base + segment->vmsize;
+                if (strncmp(segment->segname, "__PAGEZERO", 10) == 0 ||
+                    segment->vmsize == 0 || segment->vmsize > (1ULL << 32)) {
+                    cursor += command->cmdsize;
+                    continue;
+                }
+                const uint64_t end = (uint64_t)segment->vmaddr + out->slide + (uint64_t)segment->vmsize;
                 if (end > maxEnd) maxEnd = end;
             }
             cursor += command->cmdsize;
@@ -278,16 +286,27 @@ uint64_t ScanImage(const PEImage *image, const Pattern &pattern, unsigned wanted
         uint64_t end = std::min(region.end, imageEnd);
         if (start >= end || end - start < length) continue;
 
-        const size_t span = (size_t)(end - start);
-        std::vector<uint8_t> buffer(span);
-        if (PEMRead(start, buffer.data(), span) != (int)span) continue;
-        for (size_t i = 0; i + length <= span; ++i) {
-            size_t k = 0;
-            for (; k < length; ++k) {
-                if (pattern.mask[k] && buffer[i + k] != pattern.bytes[k]) break;
+        // 分块流式扫描：单块 4MB，块尾回退 length-1 字节做重叠，
+        // 峰值内存恒定，避免在主二进制上一次性申请数百 MB 被 jetsam 干掉。
+        const size_t kChunk = 4u << 20;
+        uint64_t cursor = start;
+        std::vector<uint8_t> buffer(kChunk + length);
+        while (cursor < end) {
+            const size_t want = (size_t)std::min<uint64_t>(kChunk, end - cursor);
+            const int got = PEMRead(cursor, buffer.data(), (int)want);
+            if (got <= 0) { cursor += want; continue; }
+            const size_t span = (size_t)got;
+            for (size_t i = 0; i + length <= span; ++i) {
+                size_t k = 0;
+                for (; k < length; ++k) {
+                    if (pattern.mask[k] && buffer[i + k] != pattern.bytes[k]) break;
+                }
+                if (k != length) continue;
+                if (seen++ == wanted) return cursor + i;
             }
-            if (k != length) continue;
-            if (seen++ == wanted) return start + i;
+            if (span < length || span < want) break;
+            const size_t step = span - (length - 1);
+            cursor += step ? step : span;
         }
     }
     return 0;
