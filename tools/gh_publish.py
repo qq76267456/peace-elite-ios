@@ -19,6 +19,7 @@
 """
 
 import argparse
+import hashlib
 import base64
 import json
 import os
@@ -63,16 +64,26 @@ def request(method, url, token=None, payload=None, raw=False, accept=None):
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as response:
-            body = response.read()
-            if raw:
-                return response.status, body, dict(response.headers)
-            return response.status, json.loads(body) if body else {}, dict(response.headers)
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")
-        return error.code, {"error": detail}, {}
+    last_error = ""
+    for attempt in range(1, 6):
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=90) as response:
+                body = response.read()
+                if raw:
+                    return response.status, body, dict(response.headers)
+                return response.status, json.loads(body) if body else {}, dict(response.headers)
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")
+            if error.code in (500, 502, 503, 504):
+                last_error = f"{error.code} {detail[:120]}"
+            else:
+                return error.code, {"error": detail}, {}
+        except Exception as error:  # noqa: BLE001  网络抖动/连接被断
+            last_error = f"{type(error).__name__}: {error}"
+        log(f"[重试] {method} {url} 第 {attempt} 次失败：{last_error[:120]}")
+        time.sleep(2 * attempt)
+    return 599, {"error": last_error}, {}
 
 
 def ensure_repo(token, owner, repo, private=True):
@@ -96,11 +107,19 @@ def ensure_repo(token, owner, repo, private=True):
 
 def upload_files(token, owner, repo, files, branch="main"):
     ok = 0
+    skipped = 0
     for index, relative in enumerate(files, 1):
         local = ROOT / relative
-        content = base64.b64encode(local.read_bytes()).decode("ascii")
+        data = local.read_bytes()
+        digest = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
         url = f"{API}/repos/{owner}/{repo}/contents/{urllib.parse.quote(relative)}"
         status, body, _ = request("GET", f"{url}?ref={branch}", token)
+        if status == 200 and isinstance(body, dict) and body.get("sha") == digest:
+            skipped += 1
+            ok += 1
+            log(f"[跳过] {index}/{len(files)} {relative}（内容一致）")
+            continue
+        content = base64.b64encode(data).decode("ascii")
         payload = {"message": f"add {relative}", "content": content, "branch": branch}
         if status == 200 and isinstance(body, dict) and body.get("sha"):
             payload["sha"] = body["sha"]
@@ -110,6 +129,7 @@ def upload_files(token, owner, repo, files, branch="main"):
             log(f"[上传] {index}/{len(files)} {relative}")
         else:
             log(f"[上传] 失败 {index}/{len(files)} {relative} -> {status} {body.get('error', '')[:160]}")
+    log(f"[上传汇总] 变更 {ok - skipped} 个，跳过 {skipped} 个，共 {len(files)} 个")
     return ok == len(files)
 
 
