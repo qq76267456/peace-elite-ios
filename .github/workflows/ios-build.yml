@@ -1,0 +1,50 @@
+name: build-ios-artifacts
+
+# 无 Mac 时的构建通道：借用 GitHub 的 macOS runner 编出 dylib 与启动器 ipa。
+# 游戏本体不进仓库，注入步骤在手机上用 TrollStore 完成。
+on:
+  workflow_dispatch:
+    inputs:
+      min_ios:
+        description: "最低 iOS 版本"
+        required: false
+        default: "15.0"
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: 安装 ldid
+        run: brew install ldid || pip3 install ldid
+
+      - name: 编译 dylib 与启动器
+        working-directory: ios-port
+        run: |
+          make sign MINIOS=${{ inputs.min_ios }}
+
+      - name: 打包启动器 ipa
+        working-directory: ios-port
+        run: |
+          python3 tools/make_ipa.py --app build/PeaceElite.app --output build/PeaceEliteLauncher.ipa
+
+      - name: 校验产物
+        working-directory: ios-port
+        run: |
+          python3 tools/verify_products.py build/PeaceEliteTweak.dylib build/PeaceEliteLauncher.ipa --json build/verify.json
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: peace-elite-ios
+          path: |
+            ios-port/build/PeaceEliteTweak.dylib
+            ios-port/build/PeaceEliteLauncher.ipa
+            ios-port/build/PeaceEliteLauncher.manifest.json
+            ios-port/build/verify.json
