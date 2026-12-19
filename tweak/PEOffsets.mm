@@ -207,44 +207,67 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
     // 直接在数据段里找两类候选：
     //  1) 名字表：指向分块数组且索引 0 解析为 "None" 的指针。
     //  2) 世界：指向 UWorld 且能走通 Level/Actors 的指针。
-    vm_address_t address = (vm_address_t)image.base;
-    const uint64_t imageEnd = image.base + image.size;
-    while (address < imageEnd && found < capacity) {
-        vm_size_t size = 0;
-        vm_region_submap_info_data_64_t info{};
-        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        natural_t depth = 0;
-        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &address, &size, &depth,
-                                                (vm_region_recurse_info_t)&info, &count);
-        if (kr != KERN_SUCCESS) break;
-        const uint64_t regionStart = (uint64_t)address;
-        const uint64_t regionEnd = regionStart + (uint64_t)size;
-        if (!info.is_submap && (info.protection & VM_PROT_WRITE) && size >= 8) {
-            const size_t span = (size_t)std::min<uint64_t>(size, 64ULL * 1024 * 1024);
-            std::vector<uint64_t> buffer(span / 8);
-            if (PEMRead(regionStart, buffer.data(), buffer.size() * 8) == (int)(buffer.size() * 8)) {
-                for (size_t i = 0; i < buffer.size() && found < capacity; ++i) {
-                    const uint64_t value = PEMUntag(buffer[i]);
-                    if (!PEMValidPointer(value)) continue;
-                    PEOffsetCandidate candidate{};
-                    candidate.address = regionStart + i * 8;
-                    candidate.value = value;
-                    if (PEOffsetsValidateNames(value)) {
-                        candidate.score += 2;
-                        snprintf(candidate.note, sizeof(candidate.note), "名字表候选（None 命中）");
-                    }
-                    if (PEOffsetsValidateWorld(value)) {
-                        candidate.score += 4;
-                        if (candidate.note[0])
-                            snprintf(candidate.note, sizeof(candidate.note), "名字表 + 世界对象双命中");
-                        else
-                            snprintf(candidate.note, sizeof(candidate.note), "世界对象候选（Level/Actors 校验通过）");
-                    }
-                    if (candidate.score > 0) out[found++] = candidate;
+    //
+    // 只扫 __DATA 段（GWorld/GNames 这类全局就在这），并且分块读取：
+    //  * 旧实现按 region 整段申请最多 64MB，且 region size==0 时 address 原地不动会死循环；
+    //  * 旧实现还会对数据段里每个可读指针做两遍校验，几十万次 mach_vm_read 会拖死主线程。
+    uint64_t scanStart = 0;
+    uint64_t scanEnd = 0;
+    if (!PEMDataSegmentRange(&image, &scanStart, &scanEnd)) {
+        g_Diagnostics = "定位 __DATA 段失败";
+        PELog("[偏移] %s", g_Diagnostics.c_str());
+        return 0;
+    }
+    {
+        char head[192];
+        snprintf(head, sizeof(head), "扫描 __DATA 段 0x%llX-0x%llX（%.1f MB）",
+                 (unsigned long long)scanStart, (unsigned long long)scanEnd,
+                 (double)(scanEnd - scanStart) / (1024.0 * 1024.0));
+        g_Diagnostics = head;
+        PELog("[偏移] %s", head);
+    }
+
+    const int kValidateBudget = 3000;        // 校验上限，挡住几十万次 syscall
+    const size_t kChunkBytes = 4u << 20;     // 4MB 一块，峰值内存恒定
+    const uint64_t deadlineMs = PEMonotonicMs() + 4000;   // 4 秒硬上限
+    const uint64_t budgetBytes = 512ULL << 20;            // 最多读 512MB
+    std::vector<uint64_t> buffer(kChunkBytes / 8);
+    uint64_t scannedBytes = 0;
+    uint64_t cursor = scanStart;
+    int validated = 0;
+    bool stop = false;
+
+    while (cursor < scanEnd && !stop) {
+        const size_t want = (size_t)std::min<uint64_t>(kChunkBytes, scanEnd - cursor);
+        const int got = PEMRead(cursor, buffer.data(), (int)want);
+        if (got > 0) {
+            const size_t words = (size_t)got / 8;
+            for (size_t i = 0; i < words; ++i) {
+                if (found >= capacity || validated >= kValidateBudget) { stop = true; break; }
+                const uint64_t value = PEMUntag(buffer[i]);
+                if (!PEMValidPointer(value)) continue;
+                PEOffsetCandidate candidate{};
+                candidate.address = cursor + i * 8;
+                candidate.value = value;
+                ++validated;
+                if (PEOffsetsValidateNames(value)) {
+                    candidate.score += 2;
+                    snprintf(candidate.note, sizeof(candidate.note), "名字表候选（None 命中）");
                 }
+                if (PEOffsetsValidateWorld(value)) {
+                    candidate.score += 4;
+                    if (candidate.note[0])
+                        snprintf(candidate.note, sizeof(candidate.note), "名字表 + 世界对象双命中");
+                    else
+                        snprintf(candidate.note, sizeof(candidate.note), "世界对象候选（Level/Actors 校验通过）");
+                }
+                if (candidate.score > 0) out[found++] = candidate;
             }
+            scannedBytes += (uint64_t)got;
         }
-        address = regionEnd;
+        if (got < (int)want) break;
+        cursor += want;
+        if (scannedBytes > budgetBytes || PEMonotonicMs() > deadlineMs) stop = true;
     }
 
     char report[192];
