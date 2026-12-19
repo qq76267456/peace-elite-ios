@@ -466,8 +466,9 @@ static NSArray<PESection *> *PESections(void)
     [_pages addTarget:self action:@selector(pageChanged:) forControlEvents:UIControlEventValueChanged];
     [self.view addSubview:_pages];
 
-    _table = [[UITableView alloc] initWithFrame:CGRectMake(0, 122, self.view.bounds.size.width,
-                                                           self.view.bounds.size.height - 122)
+    const CGFloat headerHeight = 122.f;
+    _table = [[UITableView alloc] initWithFrame:CGRectMake(0, headerHeight, self.view.bounds.size.width,
+                                                           MAX(self.view.bounds.size.height - headerHeight, 120.f))
                                           style:UITableViewStyleGrouped];
     _table.backgroundColor = UIColor.clearColor;
     _table.separatorColor = [UIColor colorWithWhite:.5 alpha:.25];
@@ -475,6 +476,12 @@ static NSArray<PESection *> *PESections(void)
     _table.delegate = self;
     _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    // 底部留白：滚到最后几行时不被卡片圆角与悬浮球压住，
+    // 旧实现滚到底仍有一行被裁，就是"菜单显示不全"的来源。
+    _table.contentInset = UIEdgeInsetsMake(0, 0, 56.f, 0);
+    _table.scrollIndicatorInsets = UIEdgeInsetsMake(0, 0, 56.f, 0);
+    _table.alwaysBounceVertical = YES;
+    _table.clipsToBounds = YES;
     [self.view addSubview:_table];
 }
 
