@@ -225,16 +225,18 @@ def main(argv=None):
         return 0
 
     target = out_dir / f"{args.name}.dylib"
+    # 签名必须逐个 thin 切片做：fat 头不是 Mach-O，签名器只认 FEEDFACF。
+    if args.sign:
+        for slice_path in slices:
+            fix_segment_flags(slice_path)
+            if not codesign_adhoc.sign(slice_path, args.install_name):
+                return 1
+
     if len(slices) == 1:
         shutil.copyfile(slices[0], target)
     else:
         make_fat(slices, target)
-    print(f"[fat] {target} 字节={target.stat().st_size}")
-
-    if args.sign:
-        fix_segment_flags(target)
-        if not codesign_adhoc.sign(target, args.install_name):
-            return 1
+    print(f"[产物] {target} 字节={target.stat().st_size} 切片={len(slices)}")
 
     for tool in ("file", "llvm-objdump"):
         located = shutil.which(tool)
