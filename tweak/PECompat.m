@@ -1,10 +1,37 @@
 #import "PECompat.h"
 #include <os/lock.h>
 #include <pthread.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static NSMutableString *g_PELogBuffer = nil;
 static os_unfair_lock g_PELogLock = OS_UNFAIR_LOCK_INIT;
 static const NSUInteger kPELogLimit = 256 * 1024;
+
+// 逐行落盘用的裸 fd：走 open/write，不经过 ObjC，
+// 这样崩溃信号处理里也能安全写同一份日志。
+static int g_PELogFd = -1;
+static const char *kPELogDirectory = "/var/mobile/Library/Preferences/com.gtq.peaceelite";
+static const char *kPELogFilePath = "/var/mobile/Library/Preferences/com.gtq.peaceelite/peace-elite.log";
+
+static int PELogDescriptor(void)
+{
+    if (g_PELogFd >= 0) return g_PELogFd;
+    mkdir(kPELogDirectory, 0755);
+    g_PELogFd = open(kPELogFilePath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    return g_PELogFd;
+}
+
+static void PELogRawWrite(const char *text, size_t length)
+{
+    const int fd = PELogDescriptor();
+    if (fd < 0 || !text || !length) return;
+    ssize_t ignored = write(fd, text, length);
+    (void)ignored;
+}
 
 void PELog(const char *fmt, ...)
 {
@@ -29,6 +56,60 @@ void PELog(const char *fmt, ...)
     os_unfair_lock_unlock(&g_PELogLock);
 
     fputs(line, stderr);
+    PELogRawWrite(line, strlen(line));
+}
+
+void PELogPhase(const char *phase)
+{
+    if (!phase) return;
+    char line[512];
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int n = snprintf(line, sizeof(line), "[%3ld.%03ld] >>> %s\n",
+                           (long)ts.tv_sec, (long)(ts.tv_nsec / 1000000L), phase);
+    if (n <= 0) return;
+    fputs(line, stderr);
+    PELogRawWrite(line, (size_t)n);
+}
+
+static void PESignalHandler(int sig, siginfo_t *info, void *context)
+{
+    (void)context;
+    char line[320];
+    const int n = snprintf(line, sizeof(line),
+                           "[崩溃] signal=%d(%s) addr=%p pid=%d tid=%llu\n",
+                           sig,
+                           sig == SIGSEGV ? "SIGSEGV" :
+                           sig == SIGBUS  ? "SIGBUS"  :
+                           sig == SIGABRT ? "SIGABRT" :
+                           sig == SIGILL  ? "SIGILL"  :
+                           sig == SIGFPE  ? "SIGFPE"  : "SIGTRAP",
+                           info ? info->si_addr : nullptr,
+                           (int)getpid(),
+                           (unsigned long long)pthread_mach_thread_np(pthread_self()));
+    if (n > 0) {
+        PELogRawWrite(line, (size_t)n);
+        ssize_t ignored = write(STDERR_FILENO, line, (size_t)n);
+        (void)ignored;
+    }
+    _exit(139);
+}
+
+void PECrashHandlerInstall(void)
+{
+    static char alternateStack[SIGSTKSZ * 4];
+    stack_t stack = {0};
+    stack.ss_sp = alternateStack;
+    stack.ss_size = sizeof(alternateStack);
+    sigaltstack(&stack, nullptr);
+
+    struct sigaction action = {0};
+    action.sa_sigaction = PESignalHandler;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    const int signals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
+        sigaction(signals[i], &action, nullptr);
 }
 
 NSString *PELogSnapshot(void)
