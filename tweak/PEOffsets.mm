@@ -1,0 +1,378 @@
+#import "PEOffsets.h"
+#import "PEMemory.h"
+#import "PECompat.h"
+
+#include <string>
+#include <vector>
+
+// 源码默认值快照：PEOffsetsResetToSourceDefaults 用它整体回滚。
+static const PEOffsets kSourceDefaults = {
+    // 全局：以源码数值为起点，探测页会按 iOS 构建重新校准。
+    .gworld = 0x181BF200ULL,
+    .gnames = 0x176E6650ULL,
+    .gobjects = 0x17E8B538ULL,
+    .objObjects = 0x17E8B548ULL,
+    .matrixBase = 0x18188930ULL,
+
+    .uObjectClass = 0x10,
+    .uObjectOuter = 0x20,
+    .uObjectName = 0x18,
+    .uObjectIndex = 0xC,
+    .uStructSuper = 0x30,
+
+    .netDriver = 0xC0,
+    .levels = 0xAF0,
+    .persistentLevel = 0xB8,
+    .gameState = 0xAD8,
+    .owningGameInstance = 0xB20,
+    .worldOriginLocation = 0x15F8,
+    .worldTimeSeconds = 0x15B0,
+    .myHud = 0x678,
+    .aactors = 0xA0,
+    .actorCount = 0xA8,
+
+    .localPlayers = 0x48,
+    .uPlayerController = 0x30,
+    .serverConnection = 0x88,
+
+    .acknowledgedPawn = 0x660,
+    .playerCameraManager = 0x680,
+    .controlRotation = 0x620,
+
+    .cameraCachePrivate = 0x640,
+    .cameraPovOffset = 0x10,
+    .cameraPovRotation = 0x18,
+    .cameraPovFov = 0x30,
+
+    .rootComponent = 0x260,
+    .mesh = 0x658,
+    .capsuleComponent = 0x668,
+    .capsuleHalfHeight = 0x7F0,
+    .capsuleRadius = 0x7F4,
+
+    .relativeLocation = 0x1CC,
+    .relativeRotation = 0x1D8,
+    .componentToWorld = 0x1F0,
+    .translation = 0x200,
+
+    .meshBoneArray = 0x848,
+    .meshBoneArrayFallback = 0x858,
+    .meshBoneStride = 0x30,
+    .peaceSkeletalMesh = 0x828,
+    .refBoneInfo = 0x240,
+    .refBonePose = 0x250,
+    .refBoneInfoStride = 0x10,
+
+    .peacePlayerName = 0xAF8,
+    .peaceTeamId = 0xB78,
+    .peaceIsAi = 0xB94,
+    .peaceHealth = 0x1060,
+    .peaceHealthMax = 0x1068,
+    .peaceDead = 0x10E0,
+    .peaceDying = 0x2695,
+    .peaceAds = 0x1848,
+    .peaceFiring = 0x27A8,
+    .peacePose = 0x27B8,
+    .peaceRescued = 0x2AF9,
+    .peaceVelocity = 0x250,
+    .peacePlayerState = 0x5F0,
+    .peaceController = 0x608,
+    .peaceControlRotation = 0x620,
+    .peaceActorObjectId = 0xC,
+
+    .cacheCurWeapon = 0x2818,
+    .weaponId = 0xDE8,
+    .currentUsingWeapon = 0x1170,
+    .weaponManager = 0x3830,
+    .shootComponent = 0x20D0,
+    .shootEntity = 0x20E8,
+    .bulletTrackComponent = 0x20D8,
+    .shootEntityBulletSpeed = 0x15D4,
+    .weaponFireSpeedModifier = 0x2330,
+    .shootEntityGravityModifier = 0x1604,
+    .bulletTrackRecoil = 0x208,
+
+    .gameStateAlivePlayers = 0x141C,
+    .gameStateAliveTeams = 0x148C,
+
+    .matrixOne = 0x20,
+    .matrixTwo = 0x270,
+
+    .calibrated = 0,
+    .reserved = 0,
+};
+
+PEOffsets g_Off = kSourceDefaults;
+
+namespace {
+
+std::string g_Diagnostics = "尚未探测";
+
+const char *JsonPath(void)
+{
+    static std::string path;
+    if (path.empty())
+        path = PEPathInPreferences(@"ios-offsets.json").UTF8String;
+    return path.c_str();
+}
+
+// 旧版 GNames 布局：GNames -> 分块指针数组 -> 块内 FNameEntry 指针数组。
+// FNameEntry 头 0x0C 字节，正文在 +0xC（宽字符或 ANSI）。
+bool ReadLegacyFName(uint64_t table, uint32_t index, char *out, size_t capacity)
+{
+    if (!out || capacity < 2) return false;
+    const uint64_t chunk = PEMReadPointer(table + (uint64_t)(index / 16384u) * 8);
+    if (!chunk) return false;
+    const uint64_t entry = PEMReadPointer(chunk + (uint64_t)(index % 16384u) * 8);
+    if (!entry) return false;
+    uint16_t header = 0;
+    if (PEMRead(entry, &header, sizeof(header)) != (int)sizeof(header)) return false;
+    const bool wide = (header & 1u) == 0;
+    size_t written = 0;
+    if (wide) {
+        for (size_t i = 0; i + 1 < capacity && i < 127; ++i) {
+            uint16_t code = 0;
+            if (PEMRead(entry + 0xC + i * 2, &code, sizeof(code)) != (int)sizeof(code)) return false;
+            if (!code) { out[written] = 0; return written > 0; }
+            if (code < 0x80) out[written++] = (char)code;
+            else if (code < 0x800 && written + 2 < capacity) {
+                out[written++] = (char)(0xC0 | (code >> 6));
+                out[written++] = (char)(0x80 | (code & 0x3F));
+            } else if (written + 3 < capacity) {
+                out[written++] = (char)(0xE0 | (code >> 12));
+                out[written++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                out[written++] = (char)(0x80 | (code & 0x3F));
+            } else break;
+        }
+    } else {
+        char narrow[128]{};
+        const size_t bytes = std::min<size_t>(127, capacity - 1);
+        if (PEMRead(entry + 0xC, narrow, bytes) != (int)bytes) return false;
+        narrow[bytes] = 0;
+        memcpy(out, narrow, bytes + 1);
+        written = strlen(out);
+    }
+    out[written] = 0;
+    return written > 0;
+}
+
+} // namespace
+
+void PEOffsetsResetToSourceDefaults(void)
+{
+    g_Off = kSourceDefaults;
+    g_Off.calibrated = 0;
+    g_Diagnostics = "已回滚到源码默认偏移";
+    PELog("[偏移] 已回滚到源码默认值（GWorld=0x%llX GNames=0x%llX）",
+          (unsigned long long)g_Off.gworld, (unsigned long long)g_Off.gnames);
+}
+
+bool PEOffsetsValidateNames(uint64_t tableAddress)
+{
+    if (!tableAddress) return false;
+    char name[64]{};
+    if (!ReadLegacyFName(tableAddress, 0, name, sizeof(name))) return false;
+    return strcmp(name, "None") == 0;
+}
+
+bool PEOffsetsValidateWorld(uint64_t world)
+{
+    if (!PEMValidPointer(world) || !PEMRangeReadable(world, 0x40)) return false;
+    const uint64_t netDriver = PEMReadPointer(world + g_Off.netDriver);
+    const uint64_t level = PEMReadPointer(world + g_Off.persistentLevel);
+    const uint64_t gameState = PEMReadPointer(world + g_Off.gameState);
+    if (!netDriver || !level) return false;
+    // Level 的 Actors TArray 必须自洽，这是最强的通用校验项。
+    struct Header { uint64_t data; int32_t num; int32_t max; } actors{};
+    if (PEMRead(level + g_Off.aactors, &actors, sizeof(actors)) != (int)sizeof(actors)) return false;
+    const uint64_t data = PEMUntag(actors.data);
+    if (!PEMValidPointer(data) || actors.num <= 0 || actors.num > 200000 ||
+        actors.max < actors.num || actors.max > 400000) return false;
+    if (!PEMRangeReadable(data, std::min<size_t>((size_t)actors.num * 8, 4096))) return false;
+    if (gameState && !PEMRangeReadable(gameState, 8)) return false;
+    return true;
+}
+
+int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
+{
+    if (!out || capacity <= 0) return 0;
+    PEImage image{};
+    if (!PEImageMain(&image)) {
+        g_Diagnostics = "主映像定位失败";
+        return 0;
+    }
+    g_Diagnostics = "开始扫描主映像可写数据段";
+
+    int found = 0;
+    // 直接在数据段里找两类候选：
+    //  1) 名字表：指向分块数组且索引 0 解析为 "None" 的指针。
+    //  2) 世界：指向 UWorld 且能走通 Level/Actors 的指针。
+    mach_vm_address_t address = image.base;
+    const uint64_t imageEnd = image.base + image.size;
+    while (address < imageEnd && found < capacity) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        uint32_t depth = 0;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS) break;
+        const uint64_t regionEnd = address + size;
+        if (!info.is_submap && (info.protection & VM_PROT_WRITE) && size >= 8) {
+            const size_t span = (size_t)std::min<uint64_t>(size, 64ULL * 1024 * 1024);
+            std::vector<uint64_t> buffer(span / 8);
+            if (PEMRead(address, buffer.data(), buffer.size() * 8) == (int)(buffer.size() * 8)) {
+                for (size_t i = 0; i < buffer.size() && found < capacity; ++i) {
+                    const uint64_t value = PEMUntag(buffer[i]);
+                    if (!PEMValidPointer(value)) continue;
+                    PEOffsetCandidate candidate{};
+                    candidate.address = address + i * 8;
+                    candidate.value = value;
+                    if (PEOffsetsValidateNames(value)) {
+                        candidate.score += 2;
+                        snprintf(candidate.note, sizeof(candidate.note), "名字表候选（None 命中）");
+                    }
+                    if (PEOffsetsValidateWorld(value)) {
+                        candidate.score += 4;
+                        if (candidate.note[0])
+                            snprintf(candidate.note, sizeof(candidate.note), "名字表 + 世界对象双命中");
+                        else
+                            snprintf(candidate.note, sizeof(candidate.note), "世界对象候选（Level/Actors 校验通过）");
+                    }
+                    if (candidate.score > 0) out[found++] = candidate;
+                }
+            }
+        }
+        address = regionEnd;
+    }
+
+    char report[192];
+    snprintf(report, sizeof(report), "扫描完成：候选 %d 个（按可信度排列）", found);
+    g_Diagnostics = report;
+
+    // 高分在前，方便菜单直接应用第一个。
+    for (int i = 0; i < found; ++i)
+        for (int j = i + 1; j < found; ++j)
+            if (out[j].score > out[i].score) {
+                PEOffsetCandidate temporary = out[i];
+                out[i] = out[j];
+                out[j] = temporary;
+            }
+    return found;
+}
+
+bool PEOffsetsApplyCandidate(const PEOffsetCandidate *candidate)
+{
+    if (!candidate) return false;
+    if (PEOffsetsValidateNames(candidate->value)) {
+        g_Off.gnames = candidate->address;
+        g_Off.calibrated |= 2u;
+        PELog("[偏移] GNames 校准为 0x%llX", (unsigned long long)candidate->address);
+    }
+    if (PEOffsetsValidateWorld(candidate->value)) {
+        g_Off.gworld = candidate->address;
+        g_Off.calibrated |= 1u;
+        PELog("[偏移] GWorld 校准为 0x%llX", (unsigned long long)candidate->address);
+    }
+    if (!g_Off.calibrated) return false;
+    PEOffsetsSave();
+    return true;
+}
+
+const char *PEOffsetsDiagnostics(void)
+{
+    return g_Diagnostics.c_str();
+}
+
+bool PEOffsetsSave(void)
+{
+    NSMutableDictionary *dictionary = [NSMutableDictionary dictionary];
+    const uint64_t *values = (const uint64_t *)&g_Off;
+    const size_t fieldCount = sizeof(PEOffsets) / sizeof(uint64_t);
+    NSArray<NSString *> *names = @[
+        @"gworld", @"gnames", @"gobjects", @"objObjects", @"matrixBase",
+        @"uObjectClass", @"uObjectOuter", @"uObjectName", @"uObjectIndex", @"uStructSuper",
+        @"netDriver", @"levels", @"persistentLevel", @"gameState", @"owningGameInstance",
+        @"worldOriginLocation", @"worldTimeSeconds", @"myHud", @"aactors", @"actorCount",
+        @"localPlayers", @"uPlayerController", @"serverConnection",
+        @"acknowledgedPawn", @"playerCameraManager", @"controlRotation",
+        @"cameraCachePrivate", @"cameraPovOffset", @"cameraPovRotation", @"cameraPovFov",
+        @"rootComponent", @"mesh", @"capsuleComponent", @"capsuleHalfHeight", @"capsuleRadius",
+        @"relativeLocation", @"relativeRotation", @"componentToWorld", @"translation",
+        @"meshBoneArray", @"meshBoneArrayFallback", @"meshBoneStride", @"peaceSkeletalMesh",
+        @"refBoneInfo", @"refBonePose", @"refBoneInfoStride",
+        @"peacePlayerName", @"peaceTeamId", @"peaceIsAi", @"peaceHealth", @"peaceHealthMax",
+        @"peaceDead", @"peaceDying", @"peaceAds", @"peaceFiring", @"peacePose", @"peaceRescued",
+        @"peaceVelocity", @"peacePlayerState", @"peaceController", @"peaceControlRotation",
+        @"peaceActorObjectId",
+        @"cacheCurWeapon", @"weaponId", @"currentUsingWeapon", @"weaponManager",
+        @"shootComponent", @"shootEntity", @"bulletTrackComponent", @"shootEntityBulletSpeed",
+        @"weaponFireSpeedModifier", @"shootEntityGravityModifier", @"bulletTrackRecoil",
+        @"gameStateAlivePlayers", @"gameStateAliveTeams",
+        @"matrixOne", @"matrixTwo",
+    ];
+    // 结构尾部是 calibrated/reserved 两个 32 位字段，按 64 位读取会合并成一个。
+    const size_t namedCount = std::min(fieldCount, (size_t)names.count);
+    for (size_t i = 0; i < namedCount; ++i)
+        dictionary[names[i]] = @(values[i]);
+    dictionary[@"calibrated"] = @(g_Off.calibrated);
+
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dictionary
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:&error];
+    if (!data) {
+        PELog("[偏移] 序列化失败: %s", error.localizedDescription.UTF8String);
+        return false;
+    }
+    const bool ok = [data writeToFile:@(JsonPath()) atomically:YES];
+    PELog("[偏移] 保存%s", ok ? "成功" : "失败");
+    return ok;
+}
+
+void PEOffsetsLoad(void)
+{
+    NSData *data = [NSData dataWithContentsOfFile:@(JsonPath())];
+    if (!data) {
+        PELog("[偏移] 无本地校准文件，使用源码数值起点");
+        return;
+    }
+    NSError *error = nil;
+    NSDictionary *dictionary = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (![dictionary isKindOfClass:[NSDictionary class]]) {
+        PELog("[偏移] 校准文件损坏: %s", error.localizedDescription.UTF8String);
+        return;
+    }
+    uint64_t *values = (uint64_t *)&g_Off;
+    const size_t fieldCount = sizeof(PEOffsets) / sizeof(uint64_t);
+    NSArray<NSString *> *names = @[
+        @"gworld", @"gnames", @"gobjects", @"objObjects", @"matrixBase",
+        @"uObjectClass", @"uObjectOuter", @"uObjectName", @"uObjectIndex", @"uStructSuper",
+        @"netDriver", @"levels", @"persistentLevel", @"gameState", @"owningGameInstance",
+        @"worldOriginLocation", @"worldTimeSeconds", @"myHud", @"aactors", @"actorCount",
+        @"localPlayers", @"uPlayerController", @"serverConnection",
+        @"acknowledgedPawn", @"playerCameraManager", @"controlRotation",
+        @"cameraCachePrivate", @"cameraPovOffset", @"cameraPovRotation", @"cameraPovFov",
+        @"rootComponent", @"mesh", @"capsuleComponent", @"capsuleHalfHeight", @"capsuleRadius",
+        @"relativeLocation", @"relativeRotation", @"componentToWorld", @"translation",
+        @"meshBoneArray", @"meshBoneArrayFallback", @"meshBoneStride", @"peaceSkeletalMesh",
+        @"refBoneInfo", @"refBonePose", @"refBoneInfoStride",
+        @"peacePlayerName", @"peaceTeamId", @"peaceIsAi", @"peaceHealth", @"peaceHealthMax",
+        @"peaceDead", @"peaceDying", @"peaceAds", @"peaceFiring", @"peacePose", @"peaceRescued",
+        @"peaceVelocity", @"peacePlayerState", @"peaceController", @"peaceControlRotation",
+        @"peaceActorObjectId",
+        @"cacheCurWeapon", @"weaponId", @"currentUsingWeapon", @"weaponManager",
+        @"shootComponent", @"shootEntity", @"bulletTrackComponent", @"shootEntityBulletSpeed",
+        @"weaponFireSpeedModifier", @"shootEntityGravityModifier", @"bulletTrackRecoil",
+        @"gameStateAlivePlayers", @"gameStateAliveTeams",
+        @"matrixOne", @"matrixTwo",
+    ];
+    const size_t namedCount = std::min(fieldCount, (size_t)names.count);
+    for (size_t i = 0; i < namedCount; ++i) {
+        NSNumber *number = dictionary[names[i]];
+        if ([number isKindOfClass:[NSNumber class]]) values[i] = number.unsignedLongLongValue;
+    }
+    if ([dictionary[@"calibrated"] isKindOfClass:[NSNumber class]])
+        g_Off.calibrated = [dictionary[@"calibrated"] unsignedIntValue];
+    PELog("[偏移] 已载入本地校准（标记 0x%X）", g_Off.calibrated);
+}
