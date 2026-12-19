@@ -167,30 +167,53 @@ void PEOffsetsResetToSourceDefaults(void)
           (unsigned long long)g_Off.gworld, (unsigned long long)g_Off.gnames);
 }
 
-bool PEOffsetsValidateNames(uint64_t tableAddress)
+// 主映像范围（缓存一次）：vtable 指针一定落在这里。
+static bool AddressInMainImage(uint64_t address)
 {
-    if (!tableAddress) return false;
-    char name[64]{};
-    if (!ReadLegacyFName(tableAddress, 0, name, sizeof(name))) return false;
-    return strcmp(name, "None") == 0;
+    static PEImage cached{};
+    static bool cachedOk = false;
+    if (!cachedOk) cachedOk = PEImageMain(&cached);
+    if (!cachedOk || !cached.base) return false;
+    return address >= cached.base && address < cached.base + cached.size;
 }
 
+// 名字表判定改成"偏移无关"：
+// UE4.23+ 的 GNames 是 FNamePool{ Blocks[8192] }，Blocks[0] 起点就是第一个 FNameEntry，
+// 正文在 +0x02（旧布局在 +0x0C）。所以只看块首 32 字节里有没有 "None" 的两种编码。
+bool PEOffsetsValidateNames(uint64_t tableAddress)
+{
+    if (!tableAddress || !PEMRangeReadable(tableAddress, 0x10)) return false;
+    const uint64_t block0 = PEMReadPointer(tableAddress);   // FNamePool.Blocks[0]
+    if (!block0 || !PEMRangeReadable(block0, 0x40)) return false;
+    uint8_t head[40] = {0};
+    if (PEMRead(block0, head, sizeof(head)) != (int)sizeof(head)) return false;
+    for (size_t i = 0; i + 4 <= sizeof(head); ++i)
+        if (memcmp(head + i, "None", 4) == 0) return true;
+    static const uint8_t kNoneWide[8] = {'N', 0, 'o', 0, 'n', 0, 'e', 0};
+    for (size_t i = 0; i + 8 <= sizeof(head); ++i)
+        if (memcmp(head + i, kNoneWide, 8) == 0) return true;
+    return false;
+}
+
+// 世界对象判定改成"偏移无关"：只判结构，不问 g_Off。
+//  1. 首 8 字节是 vtable，且落在主映像里（UObject 必备）；
+//  2. 对象体内至少 6 个位置是指向可读子对象的指针（UWorld 的字段全是对象指针）。
+// 这样即使偏移全错，也能把候选挑出来，再靠训练场逐个试。
 bool PEOffsetsValidateWorld(uint64_t world)
 {
-    if (!PEMValidPointer(world) || !PEMRangeReadable(world, 0x40)) return false;
-    const uint64_t netDriver = PEMReadPointer(world + g_Off.netDriver);
-    const uint64_t level = PEMReadPointer(world + g_Off.persistentLevel);
-    const uint64_t gameState = PEMReadPointer(world + g_Off.gameState);
-    if (!netDriver || !level) return false;
-    // Level 的 Actors TArray 必须自洽，这是最强的通用校验项。
-    struct Header { uint64_t data; int32_t num; int32_t max; } actors{};
-    if (PEMRead(level + g_Off.aactors, &actors, sizeof(actors)) != (int)sizeof(actors)) return false;
-    const uint64_t data = PEMUntag(actors.data);
-    if (!PEMValidPointer(data) || actors.num <= 0 || actors.num > 200000 ||
-        actors.max < actors.num || actors.max > 400000) return false;
-    if (!PEMRangeReadable(data, std::min<size_t>((size_t)actors.num * 8, 4096))) return false;
-    if (gameState && !PEMRangeReadable(gameState, 8)) return false;
-    return true;
+    if (!world || !PEMRangeReadable(world, 0x120)) return false;
+    const uint64_t vtable = PEMReadPointer(world);
+    if (!vtable || !AddressInMainImage(vtable)) return false;
+    uint64_t body[36] = {0};
+    if (PEMRead(world, body, sizeof(body)) != (int)sizeof(body)) return false;
+    int strongRefs = 0;
+    for (int i = 4; i < 36; ++i) {          // 跳过 vtable + ObjectFlags/InternalIndex
+        const uint64_t value = PEMUntag(body[i]);
+        if (value < 0x10000) continue;
+        if (!PEMRangeReadable(value, 0x10)) continue;
+        if (++strongRefs >= 6) return true;
+    }
+    return false;
 }
 
 int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
