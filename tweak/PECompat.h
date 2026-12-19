@@ -23,6 +23,9 @@ void PELogFlushToFile(void);
 // 保证"崩溃前最后一行"一定留在文件里，适合抓 8 秒后那种喷发式退出。
 void PELogPhase(const char *phase);
 
+// 当前实际生效的日志文件路径（容器内 Documents 优先），首次调用会打开 fd。
+const char *PELogFilePath(void);
+
 // 安装 SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE/SIGTRAP 兜底：
 // 崩溃时把信号名与故障地址写进同一个日志文件，再退出。
 void PECrashHandlerInstall(void);
