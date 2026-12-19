@@ -159,23 +159,18 @@ double PEResidentMB(void)
     PEOffsetsLoad();
     PEItemTableLoad();
 
-    _window = [[UIWindow alloc] initWithFrame:host.bounds];
-    _window.windowLevel = UIWindowLevelAlert + 1;
-    _window.backgroundColor = UIColor.clearColor;
-    _window.opaque = NO;
-    _window.hidden = NO;
-    if (@available(iOS 13.0, *)) _window.windowScene = host.windowScene;
-
-    _root = [[PEOverlayRootView alloc] initWithFrame:_window.bounds];
+    // 不再新建第二个 UIWindow，直接挂在游戏主窗口上。
+    // 独立窗口在这类游戏里收不到主窗口的触摸分发链，
+    // 菜单外的游戏侧按钮（公告的 X）就一直点不到；
+    // 挂进 host 之后，_root 对非菜单区域返回 nil，
+    // host 会继续向下命中游戏自己的视图，触摸天然直达。
+    _root = [[PEOverlayRootView alloc] initWithFrame:host.bounds];
     _root.backgroundColor = UIColor.clearColor;
     _root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _window.rootViewController = [UIViewController new];
-    // 直接把 _root 顶上 rootViewController 的 view 位置。
-    // 中间若再多一层全屏透明容器，标准 UIView.hitTest 在子视图全返回 nil 时
-    // 会返回"容器自己"，穿透就此断掉，游戏侧按钮（公告的 X）收不到触摸。
-    _window.rootViewController.view = _root;
+    [host addSubview:_root];
+    [host bringSubviewToFront:_root];
 
-    CGRect screenBounds = _window.bounds;
+    CGRect screenBounds = host.bounds;
     _espView = [[PEEspView alloc] initWithFrame:screenBounds];
     _espView.config = config;
     _espView.aim = [PEAimController shared];
@@ -188,7 +183,7 @@ double PEResidentMB(void)
 
     _menu = [[PEMenuController alloc] initWithConfig:config];
     // 灵动岛/刘海机型（iPhone 14 Pro Max 等）顶部避开安全区，底部让出 Home 手势条。
-    const UIEdgeInsets insets = _window.safeAreaInsets;
+    const UIEdgeInsets insets = host.safeAreaInsets;
     const CGFloat topInset = MAX(insets.top, 8.f) + 4.f;
     const CGFloat bottomInset = MAX(insets.bottom, 8.f) + 4.f;
     const CGFloat menuWidth = MIN(560.f, screenBounds.size.width * .56f);
@@ -209,7 +204,7 @@ double PEResidentMB(void)
     _root.menuVisible = config.showMenu;
     _menuVisible = config.showMenu;
     [_root addSubview:_menu.view];
-    [_window.rootViewController addChildViewController:_menu];
+    if (host.rootViewController) [host.rootViewController addChildViewController:_menu];
 
     // 悬浮球：拖动会同步到配置，点一下即呼出/收起菜单。
     _ball = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -247,8 +242,7 @@ double PEResidentMB(void)
 
     // 只把窗口挂上来，不抢 key：让游戏窗口一直握着键盘焦点，
     // 避免覆盖层一挂就让 Metal 层重排尺寸／丢焦点。
-    _window.hidden = NO;
-    if (host && !host.isKeyWindow) [host makeKeyAndVisible];
+    [host bringSubviewToFront:_root];
 
     _installed = YES;
     PELog("[覆盖层] 已安装：窗口 %.0fx%.0f 菜单宽度 %.0f", screenBounds.size.width,
@@ -345,8 +339,8 @@ double PEResidentMB(void)
     }
     [[PEAimController shared] releaseAll];
     PEHIDReleaseAll();
-    _window.hidden = YES;
-    _window = nil;
+    [_root removeFromSuperview];
+    _root = nil;
     _installed = NO;
 }
 
