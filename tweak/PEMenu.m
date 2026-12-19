@@ -6,7 +6,7 @@
 #import "PERender.h"
 #import "PEHID.h"
 
-#include <cmath>
+#include <math.h>
 
 #pragma mark - 行定义
 
@@ -387,7 +387,7 @@ static NSArray<PESection *> *PESections(void)
 }
 - (void)changed:(UISlider *)sender
 {
-    const float value = self.integer ? std::round(sender.value) : sender.value;
+    const float value = self.integer ? roundf(sender.value) : sender.value;
     self.valueLabel.text = self.integer ? [NSString stringWithFormat:@"%d", (int)value]
                                         : [NSString stringWithFormat:@"%.2f", value];
     if (self.key.length)
