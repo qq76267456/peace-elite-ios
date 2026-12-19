@@ -240,10 +240,10 @@ double PEResidentMB(void)
         [_root addGestureRecognizer:tap];
     }
 
+    // 只把窗口挂上来，不抢 key：让游戏窗口一直握着键盘焦点，
+    // 避免覆盖层一挂就让 Metal 层重排尺寸／丢焦点。
     _window.hidden = NO;
-    [_window makeKeyAndVisible];
-    // 让游戏窗口取回键盘响应权，覆盖层只关心触摸。
-    [host makeKeyAndVisible];
+    if (host && !host.isKeyWindow) [host makeKeyAndVisible];
 
     _installed = YES;
     PELog("[覆盖层] 已安装：窗口 %.0fx%.0f 菜单宽度 %.0f", screenBounds.size.width,
@@ -349,6 +349,26 @@ double PEResidentMB(void)
 {
     @autoreleasepool {
         PEConfig *config = [PEConfig shared];
+        // 未连上引擎时退避重连：旧实现 30Hz 空转会让每个 tick 都走一遍
+        // 偏移加载 + mach_vm_read 链路，日志里那段 +131 MB 就是它。
+        static uint64_t reconnectAtMs = 0;
+        static uint64_t reconnectBackoffMs = 1000;
+        static uint64_t idleTicks = 0;
+        if (!PEIsAttached()) {
+            const uint64_t nowMs = PEMonotonicMs();
+            if (nowMs >= reconnectAtMs) {
+                PEAttach();
+                reconnectAtMs = nowMs + reconnectBackoffMs;
+                reconnectBackoffMs = std::min<uint64_t>(reconnectBackoffMs * 2ull, 8000ull);
+                PELog("[引擎] 重连尝试（下次退避 %llu ms）", (unsigned long long)reconnectBackoffMs);
+            }
+            if ((++idleTicks % 300) == 0)
+                PELog("[引擎] 等待连接中（第 %llu 轮）内存=%.1f MB",
+                      (unsigned long long)idleTicks, PEResidentMB());
+            return;
+        }
+        reconnectBackoffMs = 1000;
+        reconnectAtMs = 0;
         int index = -1;
         {
             std::lock_guard<std::mutex> lock(_bufferMutex);
