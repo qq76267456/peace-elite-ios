@@ -587,14 +587,28 @@ static NSArray<PESection *> *PESections(void)
         PELogFlushToFile();
         _status.text = @"日志已写入 peace-elite.log";
     } else if ([action isEqualToString:@"probe"]) {
-        _candidateCount = PEOffsetsProbeGlobals(_candidates, 16);
-        _probeReport = [NSString stringWithUTF8String:PEOffsetsDiagnostics()];
-        NSMutableString *text = [NSMutableString stringWithFormat:@"%@", _probeReport];
-        for (int i = 0; i < MIN(_candidateCount, 4); ++i)
-            [text appendFormat:@"\n0x%llX 分=%d %s", (unsigned long long)_candidates[i].address,
-                                                      _candidates[i].score, _candidates[i].note];
-        _status.text = text;
-        PELog("[偏移] %s", text.UTF8String);
+        // 扫描放到后台队列：主线程上跑几千次 mach_vm_read 会把渲染线程拖死。
+        _status.text = @"扫描 __DATA 段中…";
+        PELogPhase("扫描候选 开始");
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            PEOffsetCandidate *scratch = (PEOffsetCandidate *)calloc(16, sizeof(PEOffsetCandidate));
+            if (!scratch) return;
+            const int count = PEOffsetsProbeGlobals(scratch, 16);
+            NSString *report = [NSString stringWithUTF8String:PEOffsetsDiagnostics()] ?: @"";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_candidateCount = count;
+                for (int i = 0; i < 16; ++i) self->_candidates[i] = scratch[i];
+                NSMutableString *text = [NSMutableString stringWithFormat:@"%@", report];
+                for (int i = 0; i < MIN(count, 4); ++i)
+                    [text appendFormat:@"\n0x%llX 分=%d %s",
+                        (unsigned long long)scratch[i].address, scratch[i].score, scratch[i].note];
+                self->_probeReport = text;
+                self->_status.text = text;
+                PELog("[偏移] %s", text.UTF8String);
+                PELogPhase("扫描候选 完成");
+                free(scratch);
+            });
+        });
     } else if ([action isEqualToString:@"applyTop"]) {
         if (_candidateCount <= 0) {
             _status.text = @"先执行扫描候选全局";
