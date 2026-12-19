@@ -1,0 +1,57 @@
+name: ios-build-linux
+
+# 没有 macOS runner 额度时的构建通道：ubuntu + clang 交叉编 arm64/arm64e。
+# 产物是未签名 dylib，由 TrollFools / TrollStore 注入时统一重签。
+on:
+  workflow_dispatch:
+    inputs:
+      sdk_tag:
+        description: "theos/sdks 里的 SDK 目录名"
+        required: false
+        default: "iPhoneOS16.5.sdk"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 工具链版本
+        run: |
+          clang --version
+          (ld64.lld --version || true)
+          (llvm-lipo --version || true)
+          ls /usr/lib/llvm-*/bin | head -30 || true
+
+      - name: 取 iPhoneOS SDK（稀疏检出，只拉一个版本）
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdkrepo
+          cd sdkrepo
+          git sparse-checkout set "${{ inputs.sdk_tag }}"
+          du -sh "${{ inputs.sdk_tag }}"
+          ls "${{ inputs.sdk_tag }}" | head
+
+      - name: 交叉编译 dylib
+        working-directory: ios-port
+        run: |
+          python3 tools/build_linux.py \
+            --sdk "$GITHUB_WORKSPACE/sdkrepo/${{ inputs.sdk_tag }}" \
+            --output build \
+            --min-ios 15.0
+
+      - name: 产物体检
+        working-directory: ios-port
+        run: |
+          file build/PeaceEliteTweak.dylib || true
+          python3 tools/verify_products.py build/PeaceEliteTweak.dylib --json build/verify.json || true
+          cat build/verify.json || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peace-elite-dylib
+          path: |
+            ios-port/build/PeaceEliteTweak.dylib
+            ios-port/build/PeaceEliteTweak.arm64
+            ios-port/build/PeaceEliteTweak.arm64e
+            ios-port/build/verify.json
