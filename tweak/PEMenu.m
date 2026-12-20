@@ -606,9 +606,12 @@ static NSArray<PESection *> *PESections(void)
                 self->_candidateCount = count;
                 for (int i = 0; i < 16; ++i) self->_candidates[i] = scratch[i];
                 NSMutableString *text = [NSMutableString stringWithFormat:@"%@", report];
+                // 槽位 → 它指向的对象，两段地址都给出来，一眼能对上日志。
                 for (int i = 0; i < MIN(count, 4); ++i)
-                    [text appendFormat:@"\n0x%llX 分=%d %s",
-                        (unsigned long long)scratch[i].address, scratch[i].score, scratch[i].note];
+                    [text appendFormat:@"\n槽=0x%llX → 0x%llX 分=%d %s",
+                        (unsigned long long)scratch[i].address,
+                        (unsigned long long)scratch[i].value,
+                        scratch[i].score, scratch[i].note];
                 self->_probeReport = text;
                 self->_status.text = text;
                 PELog("[偏移] %s", text.UTF8String);
