@@ -177,6 +177,34 @@ static bool AddressInMainImage(uint64_t address)
     return address >= cached.base && address < cached.base + cached.size;
 }
 
+// 在对象体内找自洽的 TArray 头 { data, count, max }。
+// UWorld 必有 PersistentLevel / Levels / ExtraReferencedObjects 这几个数组，
+// Level 必有 Actors。这条判据与偏移无关，只认数据形状，用来把
+// "结构看着像" 提升成 "内部容器自洽"，候选才敢直接拿去用。
+static bool FindSelfConsistentArray(uint64_t object, uint64_t *outData, uint32_t *outCount)
+{
+    uint8_t body[0x600] = {0};
+    if (PEMRead(object, body, sizeof(body)) != (int)sizeof(body)) return false;
+    for (size_t offset = 0; offset + 16 <= sizeof(body); offset += 8) {
+        uint64_t data = 0;
+        int32_t count = 0;
+        int32_t max = 0;
+        memcpy(&data, body + offset, 8);
+        memcpy(&count, body + offset + 8, 4);
+        memcpy(&max, body + offset + 12, 4);
+        data = PEMUntag(data);
+        if (data < 0x10000) continue;
+        if (count < 0 || count > 200000) continue;
+        if (max < count || max > 400000) continue;
+        const size_t probe = std::min<size_t>((size_t)count * 8, 4096);
+        if (probe == 0 || !PEMRangeReadable(data, probe)) continue;
+        if (outData) *outData = data;
+        if (outCount) *outCount = (uint32_t)count;
+        return true;
+    }
+    return false;
+}
+
 // 名字表判定改成"偏移无关"：
 // UE4.23+ 的 GNames 是 FNamePool{ Blocks[8192] }，Blocks[0] 起点就是第一个 FNameEntry，
 // 正文在 +0x02（旧布局在 +0x0C）。所以只看块首 32 字节里有没有 "None" 的两种编码。
@@ -279,10 +307,14 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
                 }
                 if (PEOffsetsValidateWorld(value)) {
                     candidate.score += 4;
+                    const bool strong = FindSelfConsistentArray(value, NULL, NULL);
+                    if (strong) candidate.score += 4;
                     if (candidate.note[0])
                         snprintf(candidate.note, sizeof(candidate.note), "名字表 + 世界对象双命中");
+                    else if (strong)
+                        snprintf(candidate.note, sizeof(candidate.note), "世界对象强命中（结构 + 容器自洽）");
                     else
-                        snprintf(candidate.note, sizeof(candidate.note), "世界对象候选（Level/Actors 校验通过）");
+                        snprintf(candidate.note, sizeof(candidate.note), "世界对象候选（结构通过）");
                 }
                 if (candidate.score > 0) out[found++] = candidate;
             }
