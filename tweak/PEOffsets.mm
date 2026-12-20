@@ -205,6 +205,36 @@ static bool FindSelfConsistentArray(uint64_t object, uint64_t *outData, uint32_t
     return false;
 }
 
+// 强特征：对象体内存在"元素本身是主映像对象指针"的数组。
+// UWorld.Levels 装 ULevel*，ULevel.Actors 装 AActor*，两者的 vtable 都在主映像；
+// 普通 UObject 极少长这样。用它把"看着像"筛成"确实挂在对象图上"。
+static int CountObjectPointerArrays(uint64_t object, uint32_t *outCount)
+{
+    uint8_t body[0x800] = {0};
+    if (PEMRead(object, body, sizeof(body)) != (int)sizeof(body)) return 0;
+    int hits = 0;
+    for (size_t offset = 0; offset + 16 <= sizeof(body); offset += 8) {
+        uint64_t data = 0;
+        int32_t count = 0;
+        int32_t max = 0;
+        memcpy(&data, body + offset, 8);
+        memcpy(&count, body + offset + 8, 4);
+        memcpy(&max, body + offset + 12, 4);
+        data = PEMUntag(data);
+        if (data < 0x10000) continue;
+        if (count <= 0 || count > 50000) continue;
+        if (max < count || max > 262144) continue;
+        if (!PEMRangeReadable(data, 8)) continue;
+        const uint64_t first = PEMReadPointer(data);      // 数组第一个元素
+        if (!first) continue;
+        const uint64_t elementVtable = PEMReadPointer(first);
+        if (!elementVtable || !AddressInMainImage(elementVtable)) continue;
+        ++hits;
+        if (outCount) *outCount = (uint32_t)count;
+    }
+    return hits;
+}
+
 // 名字表判定改成"偏移无关"：
 // UE4.23+ 的 GNames 是 FNamePool{ Blocks[8192] }，Blocks[0] 起点就是第一个 FNameEntry，
 // 正文在 +0x02（旧布局在 +0x0C）。所以只看块首 32 字节里有没有 "None" 的两种编码。
@@ -289,6 +319,7 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
     uint64_t cursor = scanStart;
     int validated = 0;
     int failedChunks = 0;
+    int strongChecked = 0;
     bool stop = false;
 
     while (cursor < scanEnd && !stop) {
@@ -320,12 +351,20 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
                 }
                 if (PEOffsetsValidateWorld(value)) {
                     candidate.score += 4;
-                    const bool strong = FindSelfConsistentArray(value, NULL, NULL);
-                    if (strong) candidate.score += 4;
+                    // 强判定代价高（每个候选最多数百次读），只对前 64 个弱命中做。
+                    bool strong = false;
+                    int actorLikeCount = 0;
+                    if (strongChecked < 64) {
+                        ++strongChecked;
+                        uint32_t firstArrayCount = 0;
+                        actorLikeCount = CountObjectPointerArrays(value, &firstArrayCount);
+                        strong = (actorLikeCount > 0) || FindSelfConsistentArray(value, NULL, NULL);
+                        if (strong && actorLikeCount > 0) candidate.score += 4;
+                    }
                     if (candidate.note[0])
                         snprintf(candidate.note, sizeof(candidate.note), "names+world");
                     else if (strong)
-                        snprintf(candidate.note, sizeof(candidate.note), "world+array(strong)");
+                        snprintf(candidate.note, sizeof(candidate.note), "world+objptr(strong)");
                     else
                         snprintf(candidate.note, sizeof(candidate.note), "world(struct)");
                 }
