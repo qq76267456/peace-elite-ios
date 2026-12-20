@@ -279,19 +279,30 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
     }
 
     const int kValidateBudget = 3000;        // 校验上限，挡住几十万次 syscall
-    const size_t kChunkBytes = 4u << 20;     // 4MB 一块，峰值内存恒定
+    // 256KB 一块：__DATA 段内部有空洞与未映射页，4MB 整块跨页会整块读失败，
+    // 一旦失败就整段放弃，表现就是"69MB 扫了半秒、候选 0 个"。
+    const size_t kChunkBytes = 256u << 10;
     const uint64_t deadlineMs = PEMonotonicMs() + 4000;   // 4 秒硬上限
     const uint64_t budgetBytes = 512ULL << 20;            // 最多读 512MB
     std::vector<uint64_t> buffer(kChunkBytes / 8);
     uint64_t scannedBytes = 0;
     uint64_t cursor = scanStart;
     int validated = 0;
+    int failedChunks = 0;
     bool stop = false;
 
     while (cursor < scanEnd && !stop) {
         const size_t want = (size_t)std::min<uint64_t>(kChunkBytes, scanEnd - cursor);
         const int got = PEMRead(cursor, buffer.data(), (int)want);
-        if (got > 0) {
+        if (got <= 0) {
+            // 这一块落在空洞/未映射页：跳过它继续，整段扫描不因此中断。
+            // 连续 64 块都读不动才认定这段没戏（约 16MB 死区）。
+            if (++failedChunks >= 64) break;
+            cursor += want;
+            continue;
+        }
+        failedChunks = 0;
+        {
             const size_t words = (size_t)got / 8;
             for (size_t i = 0; i < words; ++i) {
                 if (found >= capacity || validated >= kValidateBudget) { stop = true; break; }
@@ -321,8 +332,14 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
                 if (candidate.score > 0) out[found++] = candidate;
             }
             scannedBytes += (uint64_t)got;
+            // 每 8MB 留一行进度：日志能证明扫描真的走完了这段内存。
+            static int lastProgressMb = -1;
+            const int progressMb = (int)(scannedBytes >> 20);
+            if (progressMb >= lastProgressMb + 8) {
+                lastProgressMb = progressMb;
+                PELog("[偏移] 已扫 %d MB / 候选 %d", progressMb, found);
+            }
         }
-        if (got < (int)want) break;
         cursor += want;
         if (scannedBytes > budgetBytes || PEMonotonicMs() > deadlineMs) stop = true;
     }
