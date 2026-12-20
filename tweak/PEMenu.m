@@ -623,8 +623,17 @@ static NSArray<PESection *> *PESections(void)
         if (_candidateCount <= 0) {
             _status.text = @"先执行扫描候选全局";
         } else if (PEOffsetsApplyCandidate(&_candidates[0])) {
-            _status.text = @"已应用候选，正在重连";
-            PEAttach();
+            // 应用动作要落日志：之前这里一声不响，
+            // 日志里完全看不到"点了哪个候选、写到了哪个槽位"，事后无从对照。
+            PELog("[偏移] 应用候选 槽=0x%llX → 对象=0x%llX 分=%d %s",
+                  (unsigned long long)_candidates[0].address,
+                  (unsigned long long)_candidates[0].value,
+                  _candidates[0].score, _candidates[0].note);
+            const bool connected = PEAttach();
+            PELog("[偏移] 应用后重连 %s（GWorld 槽=0x%llX）",
+                  connected ? "成功" : "未通过校验",
+                  (unsigned long long)g_Off.gworld);
+            _status.text = connected ? @"候选已生效，引擎已连上" : @"已应用候选，校验未通过，换下一个";
         } else {
             _status.text = @"候选校验失败，换下一个版本候选";
         }
