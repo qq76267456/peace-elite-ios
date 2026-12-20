@@ -183,7 +183,7 @@ static bool AddressInMainImage(uint64_t address)
 // "结构看着像" 提升成 "内部容器自洽"，候选才敢直接拿去用。
 static bool FindSelfConsistentArray(uint64_t object, uint64_t *outData, uint32_t *outCount)
 {
-    uint8_t body[0x600] = {0};
+    uint8_t body[0x800] = {0};
     if (PEMRead(object, body, sizeof(body)) != (int)sizeof(body)) return false;
     for (size_t offset = 0; offset + 16 <= sizeof(body); offset += 8) {
         uint64_t data = 0;
@@ -196,7 +196,7 @@ static bool FindSelfConsistentArray(uint64_t object, uint64_t *outData, uint32_t
         if (data < 0x10000) continue;
         if (count < 0 || count > 200000) continue;
         if (max < count || max > 400000) continue;
-        const size_t probe = std::min<size_t>((size_t)count * 8, 4096);
+        const size_t probe = std::min<size_t>((size_t)std::max(count, 1) * 8, 4096);
         if (probe == 0 || !PEMRangeReadable(data, probe)) continue;
         if (outData) *outData = data;
         if (outCount) *outCount = (uint32_t)count;
@@ -303,18 +303,20 @@ int PEOffsetsProbeGlobals(PEOffsetCandidate *out, int capacity)
                 ++validated;
                 if (PEOffsetsValidateNames(value)) {
                     candidate.score += 2;
-                    snprintf(candidate.note, sizeof(candidate.note), "名字表候选（None 命中）");
+                    // note 一律用 ASCII：中文在 char[] 里过界截断会变成乱码，
+                    // 状态栏显示成 "%¤ΠñÁìÄò" 那种，反而看不清候选是什么。
+                    snprintf(candidate.note, sizeof(candidate.note), "names(None hit)");
                 }
                 if (PEOffsetsValidateWorld(value)) {
                     candidate.score += 4;
                     const bool strong = FindSelfConsistentArray(value, NULL, NULL);
                     if (strong) candidate.score += 4;
                     if (candidate.note[0])
-                        snprintf(candidate.note, sizeof(candidate.note), "名字表 + 世界对象双命中");
+                        snprintf(candidate.note, sizeof(candidate.note), "names+world");
                     else if (strong)
-                        snprintf(candidate.note, sizeof(candidate.note), "世界对象强命中（结构 + 容器自洽）");
+                        snprintf(candidate.note, sizeof(candidate.note), "world+array(strong)");
                     else
-                        snprintf(candidate.note, sizeof(candidate.note), "世界对象候选（结构通过）");
+                        snprintf(candidate.note, sizeof(candidate.note), "world(struct)");
                 }
                 if (candidate.score > 0) out[found++] = candidate;
             }
